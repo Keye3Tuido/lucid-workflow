@@ -1,9 +1,12 @@
 import asyncio
+import hashlib
 import json
 import logging
+import sqlite3
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from contextlib import AsyncExitStack
 from functools import wraps
 from pathlib import Path
@@ -16,6 +19,7 @@ try:
     import uvicorn
     from mcp import Client
     from coordination.mcp_server import create_server
+    from state_files import initialize_requirements, upsert_requirement
 except ImportError:
     uvicorn = None
     Client = None
@@ -134,13 +138,14 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         return self.data(result)["task_id"]
 
     async def complete(self, client_index, task_id):
-        agent, _ = self.identities[client_index]
+        agent, session = self.identities[client_index]
         result = await self.call(
             client_index,
             "tasks.complete",
             {
                 "project": self.project,
                 "agent": agent,
+                "session_id": session,
                 "task_id": task_id,
                 "verification": "真实 MCP 调用验证通过",
             },
@@ -180,11 +185,16 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
 
         claimed, duplicate = await asyncio.gather(claim_target(0, target), claim_target(1, target))
         self.assertCountEqual([claimed["task_id"], duplicate["task_id"]], [target, None])
-        self.assertEqual(await claim_target(2, "TASK-999"), {"task_id": None})
+        self.assertEqual(await claim_target(2, "TASK-999"), {"task_id": None, "reason": "not_found"})
         self.assertEqual(await self.claim(2), first)
 
     @with_clients
     async def test_three_http_clients_unlock_and_race_for_dependency(self):
+        root = self.base / "project"
+        root.mkdir()
+        self.project = str(root)
+        review_scope = {"session_id": "session-a", "project_root": self.project}
+        revision = self.data(await self.call(0, "requirements.list", review_scope))["revision"]
         roots = [await self.add_task(f"前置 {index}") for index in range(3)]
         dependent = await self.add_task("汇合任务", dependencies=roots)
         claimed = await asyncio.gather(*(self.claim(index) for index in range(3)))
@@ -201,6 +211,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 "project": self.project,
                 "task_ids": [roots[0], roots[2]],
                 "evidence": "用户准许提交这两个成果",
+                **review_scope, "revision": revision, "requirement_results": [],
             },
         )
         self.assertTrue(self.data(accepted)["ok"])
@@ -210,7 +221,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status[dependent], "working")
 
     @with_clients
-    async def test_http_question_sharing_and_business_error_mapping(self):
+    async def test_http_question_isolation_and_business_error_mapping(self):
         question = "采用哪种存储？"
         first = self.data(
             await self.call(
@@ -226,12 +237,15 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 {"project": self.project, "session_id": "session-b", "question": question},
             )
         )["question_id"]
-        self.assertEqual(first, duplicate)
+        self.assertNotEqual(first, duplicate)
+        self.assertTrue((await self.call(1, "questions.answer", {
+            "project": self.project, "session_id": "session-b", "question_id": first, "answer": "不应成功",
+        })).is_error)
         self.data(
             await self.call(
                 2,
                 "questions.answer",
-                {"project": self.project, "question_id": first, "answer": "项目外 SQLite"},
+                {"project": self.project, "session_id": "session-a", "question_id": first, "answer": "项目外 SQLite"},
             )
         )
         questions = self.data(
@@ -247,6 +261,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             {
                 "project": self.project,
                 "agent": "A",
+                "session_id": "session-a",
                 "task_id": task_id,
                 "verification": "非法迁移",
             },
@@ -268,6 +283,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             {
                 "project": self.project,
                 "agent": "A",
+                "session_id": "session-a",
                 "task_id": task_id,
                 "verification": "旧执行者写入",
             },
@@ -313,7 +329,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 0,
                 "workflow.bootstrap",
                 {
-                    "project": self.project,
+                    "project": str(project_root),
                     "session_id": "session-a",
                     "project_root": str(project_root),
                 },
@@ -345,7 +361,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 2,
                 "workflow.bootstrap",
                 {
-                    "project": self.project,
+                    "project": str(project_root),
                     "session_id": "session-b",
                     "project_root": str(project_root),
                 },
@@ -371,6 +387,485 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((project_root / ".cache").exists())
         self.assertFalse((project_root / ".todos.yml").exists())
         self.assertTrue(any((self.base / "state" / "cache").glob("*.sqlite")))
+
+    @with_clients
+    async def test_bootstrap_recovers_requirement_and_unapplied_decision(self):
+        project_root = self.base / "project"
+        project_root.mkdir()
+        session = {"session_id": "session-a", "project_root": str(project_root)}
+        workflow = {**session, "project": self.project}
+        requirement = self.data(await self.call(
+            0, "requirements.upsert", {**session, "text": "保留存量订单"},
+        ))["result"]["id"]
+        fields = {
+            "project": self.project,
+            "session_id": "session-a",
+            "scope": "session",
+            "kind": "decision",
+            "question": "取消包含已发货商品的订单时，是否只取消未发货项？",
+            "reason": "现有实现只能整单取消，决定会改变验收用例",
+            "context": "建议仅取消未发货项，以保留已发货记录。",
+            "requirement_ids": [requirement],
+        }
+        question = self.data(await self.call(0, "questions.ask", fields))["question_id"]
+        duplicate = self.data(await self.call(0, "questions.ask", fields))["question_id"]
+        self.assertEqual(duplicate, question)
+        binding = self.data(await self.call(1, "workflow.bind_project", {
+            "project_root": str(project_root), "legacy_aliases": [self.project],
+        }))
+        before = self.data(await self.call(1, "workflow.bootstrap", workflow))
+        question = binding["relocated_ids"][self.project][question]
+        workflow["project"] = before["project"]
+        self.assertEqual(before["open_questions"][0]["requirement_ids"], [requirement])
+        self.assertEqual(before["open_questions"][0]["reason"], fields["reason"])
+        self.assertEqual(before["open_questions"][0]["context"], fields["context"])
+        self.assertEqual(before["unapplied_decisions"], [])
+        apply = {"project": workflow["project"], "session_id": "session-a", "question_id": question}
+        self.assertTrue((await self.call(0, "questions.apply", apply)).is_error)
+        self.data(await self.call(0, "questions.answer", {
+            **apply, "answer": "只取消未发货项",
+        }))
+        resumed = self.data(await self.call(1, "workflow.bootstrap", workflow))
+        self.assertEqual(resumed["requirements"]["requirements"][0]["id"], requirement)
+        self.assertEqual(resumed["open_questions"], [])
+        self.assertEqual(resumed["unapplied_decisions"][0]["answer"], "只取消未发货项")
+        other = self.data(await self.call(2, "workflow.bootstrap", {**workflow, "session_id": "session-b"}))
+        self.assertEqual(other["unapplied_decisions"], [])
+        self.assertTrue((await self.call(2, "questions.apply", {**apply, "session_id": "session-b"})).is_error)
+        self.data(await self.call(1, "questions.apply", apply))
+        after = self.data(await self.call(0, "workflow.bootstrap", workflow))
+        self.assertEqual(after["unapplied_decisions"], [])
+
+    @with_clients
+    async def test_delivery_checkpoint_requires_current_evidence_before_task_acceptance(self):
+        project_root = self.base / "project"
+        project_root.mkdir()
+        session = {"session_id": "session-a", "project_root": str(project_root)}
+        workflow = {**session, "project": self.project}
+        requirement = self.data(await self.call(
+            0, "requirements.upsert", {**session, "text": "保留存量订单"},
+        ))["result"]["id"]
+        task = await self.add_task("实现取消订单")
+        self.assertEqual(await self.claim(0), task)
+        self.data(await self.call(0, "tasks.complete", {
+            "project": self.project, "agent": "A", "session_id": "session-a", "task_id": task, "verification": "取消流程已测试",
+        }))
+        coordination = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertIsNone(coordination["requirements_passed"])
+        binding = self.data(await self.call(0, "workflow.bind_project", {
+            "project_root": str(project_root), "legacy_aliases": [self.project],
+        }))
+        baseline = self.data(await self.call(0, "workflow.bootstrap", workflow))
+        task = binding["relocated_ids"][self.project][task]
+        workflow.update(project=baseline["project"], revision=baseline["revision"])
+        delivery = {**workflow, "task_ids": [task], "user_evidence": "同意提交"}
+        no_revision = {key: val for key, val in delivery.items() if key != "revision"}
+        self.assertTrue((await self.call(0, "workflow.checkpoint", no_revision)).is_error)
+        self.assertTrue((await self.call(0, "workflow.checkpoint", {**delivery, "requirement_results": []})).is_error)
+        review = {"requirement_id": requirement, "status": "unmet", "evidence": "存量订单回归失败", "reason": "已有订单仍被删除"}
+        failed = self.data(await self.call(0, "workflow.checkpoint", {**delivery, "requirement_results": [review]}))
+        self.assertFalse(failed["requirements_passed"])
+        self.assertEqual(failed["tasks"][0]["status"], "done")
+        self.assertEqual(failed["cleaned"], [])
+        resumed = self.data(await self.call(1, "workflow.bootstrap", workflow))
+        self.assertEqual(resumed["requirements"]["response_review"]["results"], [review])
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        reviewed = {"requirement_id": requirement, "status": "met", "evidence": "存量订单回归通过"}
+        passed_without_acceptance = self.data(await self.call(0, "workflow.checkpoint", {
+            **workflow, "task_ids": [task], "requirement_results": [reviewed],
+        }))
+        self.assertTrue(passed_without_acceptance["requirements_passed"])
+        self.assertEqual(passed_without_acceptance["tasks"][0]["status"], "done")
+        passed = self.data(await self.call(0, "workflow.checkpoint", {**delivery, "requirement_results": [reviewed]}))
+        self.assertTrue(passed["requirements_passed"])
+        self.assertEqual(passed["cleaned"], [task])
+
+    @with_clients
+    async def test_explicit_inheritance_has_provenance_and_requires_fresh_current_session_review(self):
+        root = self.base / "project"
+        root.mkdir()
+        source = {"session_id": "session-a", "project_root": str(root)}
+        target = {**source, "session_id": "session-b"}
+        source_id = self.data(await self.call(0, "requirements.upsert", {**source, "text": "兼容旧订单"}))["result"]["id"]
+        original = self.data(await self.call(0, "requirements.list", source))
+        reviewed = {"requirement_id": source_id, "status": "met", "evidence": "仅对旧会话有效"}
+        self.data(await self.call(0, "requirements.review", {**source, "revision": original["revision"], "results": [reviewed]}))
+        question = self.data(await self.call(0, "questions.ask", {
+            "project": str(root), "session_id": "session-a", "question": "保留旧配置吗？",
+        }))["question_id"]
+        self.data(await self.call(0, "questions.answer", {
+            "project": str(root), "session_id": "session-a", "question_id": question, "answer": "保留",
+        }))
+        fresh = self.data(await self.call(1, "workflow.bootstrap", {**target, "project": str(root)}))
+        self.assertEqual(fresh["requirements"]["requirements"], [])
+        self.assertEqual(fresh["open_questions"], [])
+        self.assertEqual(self.data(await self.call(1, "questions.list", {
+            "project": str(root), "session_id": "session-b",
+        }))["questions"], [])
+        inheritance = {**target, "source_session_id": "session-a", "source_item_id": source_id}
+        self.assertTrue((await self.call(1, "requirements.inherit", {**inheritance, "user_evidence": ""})).is_error)
+        approved = {**inheritance, "user_evidence": "请沿用"}
+        req_id = self.data(await self.call(1, "requirements.inherit", approved))["result"]["id"]
+        self.assertEqual(self.data(await self.call(1, "requirements.inherit", approved))["result"]["id"], req_id)
+        decision = self.data(await self.call(1, "requirements.inherit", {**approved, "source_item_id": question}))["result"]["id"]
+        current = self.data(await self.call(1, "requirements.list", target))
+        imported, imported_decision = current["document"]["requirements"]
+        self.assertEqual(json.loads(imported["source_quote"].removeprefix("沿用来源 ")), {
+            "会话": "session-a", "条目": source_id, "用户依据": "请沿用",
+        })
+        self.assertIn(question, imported_decision["source_quote"])
+        self.assertIn("保留旧配置吗？", imported_decision["text"])
+        self.assertEqual(current["document"]["response_review"], {"results": []})
+        evidence = [{**reviewed, "requirement_id": item_id, "evidence": "本会话回归通过"} for item_id in (req_id, decision)]
+        self.assertTrue((await self.call(1, "requirements.review", {**target, "revision": original["revision"], "results": evidence})).is_error)
+        for text in ("修改中的要求", "兼容旧订单"):
+            self.data(await self.call(1, "requirements.upsert", {**target, "requirement_id": req_id, "text": text}))
+        self.assertTrue((await self.call(1, "requirements.review", {**target, "revision": current["revision"], "results": evidence})).is_error)
+        latest = self.data(await self.call(1, "requirements.list", target))
+        self.data(await self.call(1, "requirements.review", {**target, "revision": latest["revision"], "results": evidence}))
+
+    @with_clients
+    async def test_bootstrap_does_not_bind_an_unverified_legacy_key(self):
+        root = self.base / "canonical"
+        root.mkdir()
+        await self.add_task("legacy")
+        result = await self.call(0, "workflow.bootstrap", {
+            "project": self.project, "project_root": str(root), "session_id": "session-a",
+        })
+        self.assertTrue(result.is_error)
+        self.assertEqual(self.data(await self.call(0, "tasks.list", {"project": str(root)}))["tasks"], [])
+
+    @with_clients
+    async def test_migration_reports_ambiguous_requirements_and_resolves_qualified_references(self):
+        root = self.base / "canonical"
+        root.mkdir()
+        scope = {"project_root": str(root), "session_id": "session-a"}
+        legacy = await self.add_task("legacy")
+        canonical = self.data(await self.call(0, "tasks.add", {
+            "project": str(root), "title": "canonical", "acceptance_criteria": ["verified"],
+        }))["task_id"]
+        self.assertEqual(legacy, canonical)
+        request = {**scope, "text": "task requirement", "scope": "task", "expires_when": "task done"}
+        item_id = self.data(await self.call(0, "requirements.upsert", {
+            **request, "task_ids": [legacy],
+        }))["result"]["id"]
+        explicitly_linked = self.data(await self.call(0, "requirements.upsert", {
+            **request, "task_ids": [f"{root}::{canonical}"],
+        }))["result"]["id"]
+        binding = self.data(await self.call(0, "workflow.bind_project", {
+            "project_root": str(root), "legacy_aliases": [self.project],
+        }))
+        moved = binding["relocated_ids"][self.project][legacy]
+        current = self.data(await self.call(0, "requirements.list", scope))
+        self.assertEqual(current["task_reference_conflicts"], [{
+            "requirement_id": item_id, "task_id": legacy,
+            "candidates": {str(root.resolve()): canonical, self.project: moved},
+        }])
+        check = {**scope, "project": str(root), "revision": current["revision"], "requirement_results": [
+            {"requirement_id": item, "status": "met", "evidence": "tested"}
+            for item in (item_id, explicitly_linked)
+        ]}
+        self.assertTrue((await self.call(0, "workflow.checkpoint", check)).is_error)
+        self.data(await self.call(0, "requirements.upsert", {
+            **request, "requirement_id": item_id, "task_ids": [f"{self.project}::{legacy}"],
+        }))
+        fixed = self.data(await self.call(0, "workflow.bootstrap", {**scope, "project": str(root)}))
+        self.assertEqual(fixed["task_reference_conflicts"], [])
+        self.assertEqual([entry["task_ids"] for entry in fixed["requirements"]["requirements"]], [[moved], [canonical]])
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **check, "revision": fixed["revision"],
+        }))["requirements_passed"])
+
+    @with_clients
+    async def test_task_acceptance_cannot_bypass_unmet_review(self):
+        root = self.base / "canonical"
+        root.mkdir()
+        self.project = str(root)
+        task_id = await self.add_task("done")
+        await self.claim(0)
+        self.data(await self.call(0, "tasks.complete", {
+            "project": self.project, "task_id": task_id, "agent": "A", "session_id": "session-a", "verification": "tested",
+        }))
+        scope = {"project_root": self.project, "session_id": "session-a"}
+        item_id = self.data(await self.call(0, "requirements.upsert", {**scope, "text": "expected"}))["result"]["id"]
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        accept = {"project": self.project, "task_ids": [task_id], "evidence": "approved"}
+        self.assertTrue((await self.call(0, "tasks.accept", accept)).is_error)
+        check = {**accept, **scope, "revision": rev}
+        unmet = {"requirement_id": item_id, "status": "unmet", "reason": "mismatch", "evidence": "tested"}
+        self.assertTrue((await self.call(0, "tasks.accept", {**check, "requirement_results": [unmet]})).is_error)
+        self.assertEqual(self.data(await self.call(0, "tasks.clean_accepted", {"project": self.project}))["removed"], [])
+        met = {"requirement_id": item_id, "status": "met", "evidence": "passed"}
+        self.assertTrue(self.data(await self.call(0, "tasks.accept", {**check, "requirement_results": [met]}))["ok"])
+
+    @with_clients
+    async def test_inheritance_preserves_task_scope_and_v142_yaml_shape(self):
+        root = self.base / "canonical"
+        root.mkdir()
+        source = {"project_root": str(root), "session_id": "session-a"}
+        target = {**source, "session_id": "session-b"}
+        original = self.data(await self.call(0, "requirements.upsert", {
+            **source, "text": "temporary", "scope": "task", "task_ids": ["TASK-001"], "expires_when": "task done",
+        }))["result"]["id"]
+        self.data(await self.call(1, "requirements.inherit", {
+            **target, "source_session_id": source["session_id"], "source_item_id": original, "user_evidence": "approved",
+        }))
+        document = self.data(await self.call(1, "requirements.list", target))["document"]
+        item = document["requirements"][0]
+        self.assertEqual(item["scope"], "task")
+        self.assertEqual(item["task_ids"], ["TASK-001"])
+        self.assertEqual(item["expires_when"], "task done")
+        self.assertIn(original, item["source_quote"])
+        self.assertIn(source["session_id"], item["source_quote"])
+        self.assertEqual(set(document), {"schema_version", "session", "next_requirement_number", "requirements", "response_review"})
+        self.assertNotIn("origin", item)
+
+    @with_clients
+    async def test_shared_executor_cannot_mutate_lease_without_own_session(self):
+        item = await self.add_task("leased")
+        await self.claim(0)
+        ref = {"project": self.project, "task_id": item, "agent": "A"}
+        for tool, extra in (("tasks.heartbeat", {}), ("tasks.complete", {"verification": "verified"})):
+            self.assertTrue((await self.call(1, tool, {**ref, **extra})).is_error)
+            self.assertTrue((await self.call(1, tool, {**ref, **extra, "session_id": "session-b"})).is_error)
+            self.assertTrue(self.data(await self.call(0, tool, {**ref, **extra, "session_id": "session-a"}))["ok"])
+
+    @with_clients
+    async def test_v142_answer_can_only_mutate_legacy_project_questions(self):
+        from coordination.core import Coordinator
+        prior = Coordinator(self.database).ask_question(self.project, "session-a", "legacy open", "project")
+        params = {"project": self.project, "answer": "confirmed"}
+        self.assertTrue(self.data(await self.call(0, "questions.answer", {**params, "question_id": prior}))["ok"])
+        new = self.data(await self.call(1, "questions.ask", {
+            "project": self.project, "session_id": "session-b", "question": "new open",
+        }))["question_id"]
+        self.assertTrue((await self.call(0, "questions.answer", {**params, "question_id": new})).is_error)
+
+    @with_clients
+    async def test_unbound_old_absolute_key_targets_its_own_question(self):
+        import sqlite3
+
+        root = self.base.resolve() / "canonical"
+        root.mkdir()
+        alias = root.with_name("legacy-link")
+        try:
+            alias.symlink_to(root, target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"不能创建目录链接: {exc}")
+        with sqlite3.connect(self.database) as store:
+            for key, text in ((str(root), "canonical question"), (str(alias), "legacy question")):
+                store.execute("INSERT INTO counters VALUES (?, 'questions', 2)", (key,))
+                store.execute(
+                    """INSERT INTO questions (project, id, session_id, scope, question, status)
+                       VALUES (?, 'Q-001', 'session-a', 'project', ?, 'open')""", (key, text),
+                )
+        self.data(await self.call(0, "questions.answer", {
+            "project": str(alias), "question_id": "Q-001", "answer": "legacy answer",
+        }))
+        binding = self.data(await self.call(0, "workflow.bind_project", {
+            "project_root": str(root), "legacy_aliases": [str(alias)],
+        }))
+        questions = self.data(await self.call(0, "questions.list", {
+            "project": str(root), "session_id": "session-a",
+        }))["questions"]
+        self.assertEqual([(item["question"], item["answer"]) for item in questions], [
+            ("canonical question", None), ("legacy question", "legacy answer"),
+        ])
+        self.assertEqual(binding["relocated_ids"][str(alias)]["Q-001"], "Q-002")
+
+    @with_clients
+    async def test_acceptance_respects_task_requirements_in_their_own_session(self):
+        root = self.base / "canonical"
+        root.mkdir()
+        self.project = str(root)
+        task = await self.add_task("restore")
+        other = await self.add_task("unrelated")
+        for item in (task, other):
+            self.assertEqual(await self.claim(0), item)
+            self.assertTrue(await self.complete(0, item))
+        source = {"project_root": str(root), "session_id": "session-a"}
+        target = {**source, "session_id": "session-b"}
+        req = self.data(await self.call(0, "requirements.upsert", {
+            **source, "text": "restore record 42", "scope": "task", "task_ids": [task], "expires_when": "task done",
+        }))["result"]["id"]
+        source_revision = self.data(await self.call(0, "requirements.list", source))["revision"]
+        target_revision = self.data(await self.call(1, "requirements.list", target))["revision"]
+        unchecked = {**target, "project": self.project, "revision": target_revision, "requirement_results": []}
+        for source_status in (None, "unmet", "not_applicable"):
+            if source_status:
+                result = {"requirement_id": req, "status": source_status, "evidence": "restore incomplete"}
+                if source_status == "unmet":
+                    result["reason"] = "record 42 missing"
+                self.data(await self.call(0, "requirements.review", {**source, "revision": source_revision, "results": [result]}))
+            for tool, evidence_key in (("tasks.accept", "evidence"), ("workflow.checkpoint", "user_evidence")):
+                self.assertTrue((await self.call(1, tool, {
+                    **unchecked, "task_ids": [task], evidence_key: "accept restore",
+                })).is_error)
+        unrelated = self.data(await self.call(1, "workflow.checkpoint", {
+            **unchecked, "task_ids": [other], "user_evidence": "accept unrelated",
+        }))
+        self.assertEqual(unrelated["cleaned"], [other])
+        self.data(await self.call(0, "requirements.review", {
+            **source, "revision": source_revision,
+            "results": [{"requirement_id": req, "status": "met", "evidence": "verified that record 42 is present"}],
+        }))
+        self.data(await self.call(0, "requirements.upsert", {
+            **source, "requirement_id": req, "text": "restore records 42 and 43",
+        }))
+        self.assertTrue((await self.call(1, "tasks.accept", {
+            **unchecked, "task_ids": [task], "evidence": "accept restore",
+        })).is_error)
+        updated_revision = self.data(await self.call(0, "requirements.list", source))["revision"]
+        self.data(await self.call(0, "requirements.review", {
+            **source, "revision": updated_revision,
+            "results": [{"requirement_id": req, "status": "met", "evidence": "verified both records"}],
+        }))
+        delivered = self.data(await self.call(1, "workflow.checkpoint", {
+            **unchecked, "task_ids": [task], "user_evidence": "accept restore",
+        }))
+        self.assertEqual(delivered["cleaned"], [task])
+
+    async def prepare_delivery(self):
+        root = self.base / "delivery-project"
+        root.mkdir()
+        self.project = str(root)
+        task = await self.add_task("verified task")
+        self.assertEqual(await self.claim(0), task)
+        await self.complete(0, task)
+        session = {"project_root": self.project, "session_id": "session-a"}
+        baseline = self.data(await self.call(0, "workflow.bootstrap", {**session, "project": self.project}))
+        return {
+            **session, "project": self.project, "revision": baseline["revision"],
+            "requirement_results": [], "task_ids": [task], "user_evidence": "approved",
+        }
+
+    def requirements_file(self, session_id):
+        key = hashlib.sha256(session_id.encode()).hexdigest()
+        return self.database.parent / "sessions" / key / "requirements.yml"
+
+    @with_clients
+    async def test_checkpoint_only_loads_requirements_for_the_current_project(self):
+        delivery = await self.prepare_delivery()
+        other_root = self.base / "other-project"
+        other_root.mkdir()
+        source = {"project_root": self.project, "session_id": "session-b"}
+        other = {"project_root": str(other_root), "session_id": "session-c"}
+        self.data(await self.call(1, "requirements.upsert", {
+            **source, "text": "preserve the record", "scope": "task", "task_ids": delivery["task_ids"],
+            "expires_when": "task accepted",
+        }))
+        self.data(await self.call(2, "requirements.upsert", {**other, "text": "unrelated requirement"}))
+        same_project_file = self.requirements_file("session-b")
+        original = same_project_file.read_bytes()
+        self.requirements_file("session-c").write_bytes(b"invalid: [\n")
+        same_project_file.write_bytes(b"invalid: [\n")
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        same_project_file.unlink()
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        self.assertTrue((await self.call(1, "requirements.list", source)).is_error)
+        self.assertFalse(same_project_file.exists())
+        same_project_file.write_bytes(original)
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        baseline = self.data(await self.call(1, "requirements.list", source))
+        self.data(await self.call(1, "requirements.review", {
+            **source, "revision": baseline["revision"],
+            "results": [{"requirement_id": "REQ-001", "status": "met", "evidence": "record present"}],
+        }))
+        self.assertEqual(self.data(await self.call(0, "workflow.checkpoint", delivery))["cleaned"], delivery["task_ids"])
+
+    @with_clients
+    async def test_checkpoint_indexes_legacy_requirements_on_restart(self):
+        delivery = await self.prepare_delivery()
+        other_root = self.base / "other-project"
+        other_root.mkdir()
+        # Reproduce files written before the ownership index existed.
+        source_file = self.requirements_file("legacy-source")
+        other_file = self.requirements_file("legacy-other")
+        for path, session_id, root in (
+            (source_file, "legacy-source", Path(self.project)), (other_file, "legacy-other", other_root),
+        ):
+            initialize_requirements(Namespace(file=path, session_id=session_id, project_root=root, command="init"))
+        upsert_requirement(Namespace(
+            file=source_file, session_id="legacy-source", project_root=Path(self.project), command="upsert",
+            id=None, text="preserve the legacy record", polarity=None, scope="task",
+            task_id=delivery["task_ids"], source_quote=None, expires_when="task accepted",
+        ))
+        original_other = other_file.read_bytes()
+        # If even the legacy ownership header is unreadable, acceptance fails closed.
+        other_file.write_bytes(b"unreadable header: [\n")
+        await self.stop_server()
+        await self.start_server()
+        await self.open_clients()
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        other_file.write_bytes(original_other + b"\ninvalid: [\n")
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        source = {"project_root": self.project, "session_id": "legacy-source"}
+        baseline = self.data(await self.call(1, "requirements.list", source))
+        self.data(await self.call(1, "requirements.review", {
+            **source, "revision": baseline["revision"],
+            "results": [{"requirement_id": "REQ-001", "status": "met", "evidence": "legacy record present"}],
+        }))
+        self.assertEqual(self.data(await self.call(0, "workflow.checkpoint", delivery))["cleaned"], delivery["task_ids"])
+
+    @with_clients
+    async def test_checkpoint_rolls_back_acceptance_and_can_retry_failed_cleanup(self):
+        delivery = await self.prepare_delivery()
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("""
+                CREATE TRIGGER fail_cleanup BEFORE DELETE ON tasks
+                BEGIN SELECT RAISE(ABORT, 'simulated cleanup failure'); END
+            """)
+        self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        tasks = self.data(await self.call(0, "tasks.list", {"project": self.project}))["tasks"]
+        self.assertEqual(tasks[0]["status"], "done")
+        self.assertIsNone(tasks[0]["acceptance_evidence"])
+        events = self.data(await self.call(0, "events.list", {"project": self.project}))["events"]
+        self.assertNotIn("accepted", [event["action"] for event in events])
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("DROP TRIGGER fail_cleanup")
+        self.assertEqual(self.data(await self.call(0, "workflow.checkpoint", delivery))["cleaned"], delivery["task_ids"])
+
+    @with_clients
+    async def test_editing_inherited_quote_preserves_legacy_and_new_provenance(self):
+        root = self.base / "canonical"
+        root.mkdir()
+        source = {"project_root": str(root), "session_id": "session-a"}
+        target = {**source, "session_id": "session-b"}
+        original = self.data(await self.call(0, "requirements.upsert", {**source, "text": "original"}))["result"]["id"]
+        legacy_quote = f"来源会话 session-a，条目 {original}\n用户依据：旧授权"
+        legacy_id = self.data(await self.call(1, "requirements.upsert", {
+            **target, "text": "legacy import", "source_quote": legacy_quote,
+        }))["result"]["id"]
+        inherited_id = self.data(await self.call(1, "requirements.inherit", {
+            **target, "source_session_id": "session-a", "source_item_id": original,
+            "user_evidence": "本轮授权\n第二行",
+        }))["result"]["id"]
+        for item_id in (legacy_id, inherited_id):
+            for quote in ("新的用户原话", "第二条用户原话", "updated"):
+                self.data(await self.call(1, "requirements.upsert", {
+                    **target, "requirement_id": item_id, "text": "updated", "source_quote": quote,
+                }))
+            items = self.data(await self.call(1, "requirements.list", target))["document"]["requirements"]
+            quote = next(item["source_quote"] for item in items if item["id"] == item_id)
+            self.assertIn("session-a", quote)
+            self.assertIn(original, quote)
+            self.assertIn("旧授权" if item_id == legacy_id else "本轮授权", quote)
+            self.assertNotIn("第二条用户原话", quote)
+
+    @with_clients
+    async def test_lists_page_by_cursor_without_repeating_rows(self):
+        tasks = [await self.add_task(f"待办 {number}") for number in range(4)]
+        params = {"project": self.project, "limit": 2}
+        first = self.data(await self.call(0, "tasks.list", params))
+        second = self.data(await self.call(0, "tasks.list", {**params, "after": first["next_after"]}))
+        self.assertEqual([item["id"] for item in first["tasks"] + second["tasks"]], tasks)
+        self.assertIsNone(second["next_after"])
+        first_events = self.data(await self.call(0, "events.list", params))
+        second_events = self.data(await self.call(0, "events.list", {**params, "after": first_events["next_after"]}))
+        self.assertLess(first_events["events"][-1]["sequence"], second_events["events"][0]["sequence"])
+        self.assertTrue((await self.call(0, "events.list", {**params, "limit": 101})).is_error)
 
     @with_clients
     async def test_http_service_restart_recovers_external_state(self):

@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import copy
+import hashlib
 import json
 import os
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -63,16 +66,73 @@ def string_list(value: Any, allow_empty: bool = True) -> bool:
     )
 
 
+def requirements_revision(data: dict[str, Any]) -> str:
+    session = data["session"]
+    payload = json.dumps(
+        [session["id"], session["project_root"], session["updated_at"],
+         data["next_requirement_number"], data["requirements"]],
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def mark_requirements_changed(data: dict[str, Any]) -> None:
+    previous = datetime.fromisoformat(data["session"]["updated_at"].replace("Z", "+00:00"))
+    now = max(datetime.now(timezone.utc), previous + timedelta(microseconds=1))
+    data["session"]["updated_at"] = now.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    data["response_review"] = {"results": []}
+
+
+INHERITANCE_PREFIX = "沿用来源 "
+
+
+def inheritance_quote(session_id: str, item_id: str, evidence: str) -> str:
+    provenance = {"会话": session_id, "条目": item_id, "用户依据": evidence}
+    return INHERITANCE_PREFIX + json.dumps(provenance, ensure_ascii=False)
+
+
+def inherited_quote_prefix(quote: str) -> str:
+    header, _, remaining = quote.partition("\n")
+    if header.startswith(INHERITANCE_PREFIX):
+        try:
+            provenance = json.loads(header[len(INHERITANCE_PREFIX):])
+        except json.JSONDecodeError:
+            return ""
+        if isinstance(provenance, dict) and {"会话", "条目", "用户依据"} <= provenance.keys():
+            return header
+    if header.startswith("来源会话 ") and remaining.startswith("用户依据："):
+        identity = header[len("来源会话 "):]
+        session_id, separator, item_id = identity.rpartition("，条目 ")
+        if separator and session_id and item_id:
+            return inheritance_quote(session_id, item_id, remaining[len("用户依据："):])
+    return ""
+
+
+def normalize_development_requirements(data: dict[str, Any]) -> None:
+    # Earlier development builds wrote fields rejected by the v1.4.2 reader.
+    data.pop("requirements_generation", None)
+    for item in data["requirements"]:
+        origin = item.pop("origin", None)
+        if origin:
+            quote = inheritance_quote(origin["session_id"], origin["item_id"], origin["user_evidence"])
+            original = item.get("source_quote")
+            item["source_quote"] = f"{quote}\n原文：{original}" if original else quote
+
+
 def validate_requirements_data(data: Any) -> list[str]:
     errors = require_keys(
         data,
         {"schema_version", "session", "next_requirement_number", "requirements", "response_review"},
+        {"requirements_generation"},
         context="requirements",
     )
     if errors:
         return errors
     if data.get("schema_version") != "1.0":
         errors.append("schema_version 必须是字符串 '1.0'")
+    generation = data.get("requirements_generation", 0)
+    if type(generation) is not int or generation < 0:
+        errors.append("requirements_generation 必须是非负整数")
     session = data.get("session")
     errors.extend(
         require_keys(session, {"id", "project_root", "created_at", "updated_at"}, context="session")
@@ -94,7 +154,7 @@ def validate_requirements_data(data: Any) -> list[str]:
         errors.append("requirements 必须是列表")
         requirements = []
     ids = []
-    optional = {"polarity", "scope", "task_ids", "source_quote", "expires_when"}
+    optional = {"polarity", "scope", "task_ids", "source_quote", "expires_when", "origin"}
     for index, requirement in enumerate(requirements):
         context = f"requirements[{index}]"
         errors.extend(require_keys(requirement, {"id", "text"}, optional, context))
@@ -129,6 +189,13 @@ def validate_requirements_data(data: Any) -> list[str]:
                 errors.append(f"{context} 仅 task 范围可包含 task_ids")
         if "source_quote" in requirement and not nonempty_string(requirement["source_quote"]):
             errors.append(f"{context}.source_quote 必须是非空字符串")
+        if "origin" in requirement:
+            origin = requirement["origin"]
+            keys = {"session_id", "item_id", "user_evidence"}
+            if not isinstance(origin, dict) or set(origin) != keys or not all(
+                nonempty_string(origin[key]) for key in keys
+            ):
+                errors.append(f"{context}.origin 必须包含来源会话、条目和用户依据")
     if len(ids) != len(set(ids)):
         errors.append("requirements 含重复 ID")
     if isinstance(next_number, int) and not isinstance(next_number, bool):
@@ -361,6 +428,8 @@ def mutate(path: Path, kind: str, operation: Callable[[Any], Any], arguments: An
         if kind == "todos":
             ensure_todos_gitignore(path)
         result = operation(data)
+        if kind == "requirements":
+            normalize_development_requirements(data)
         errors = validate_document(path, data, kind)
         if errors:
             raise StateError("; ".join(errors))
@@ -441,9 +510,9 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
         if arguments.id is None:
             if not nonempty_string(arguments.text):
                 raise StateError("新增要求必须提供 --text")
+            normalize_development_requirements(data)
             number = data["next_requirement_number"]
             requirement_id = f"REQ-{number:03d}"
-            data["next_requirement_number"] = number + 1
             requirement = {"id": requirement_id, "text": arguments.text}
             scope = arguments.scope or "session"
             polarity = arguments.polarity or "required"
@@ -457,9 +526,16 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
                 requirement["source_quote"] = arguments.source_quote
             if scope != "session" and arguments.expires_when:
                 requirement["expires_when"] = arguments.expires_when
+            if getattr(arguments, "inherited", False):
+                fields = {key: value for key, value in requirement.items() if key != "id"}
+                for item in data["requirements"]:
+                    if {key: value for key, value in item.items() if key != "id"} == fields:
+                        return {"id": item["id"]}
+            data["next_requirement_number"] = number + 1
             data["requirements"].append(requirement)
         else:
             requirement = find_item(data["requirements"], arguments.id, "要求")
+            previous = copy.deepcopy(requirement)
             requirement_id = arguments.id
             if arguments.text is not None:
                 requirement["text"] = arguments.text
@@ -469,10 +545,18 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
                 else:
                     requirement["polarity"] = arguments.polarity
             if arguments.source_quote is not None:
-                if arguments.source_quote == requirement["text"]:
+                provenance = inherited_quote_prefix(previous.get("source_quote", ""))
+                quote = arguments.source_quote
+                if provenance:
+                    if inherited_quote_prefix(quote) == provenance:
+                        quote = quote.partition("\n")[2] if quote.startswith(INHERITANCE_PREFIX) else ""
+                    requirement["source_quote"] = provenance
+                    if quote and quote != requirement["text"]:
+                        requirement["source_quote"] += "\n" + quote
+                elif quote == requirement["text"]:
                     requirement.pop("source_quote", None)
                 else:
-                    requirement["source_quote"] = arguments.source_quote
+                    requirement["source_quote"] = quote
             if arguments.scope is not None:
                 if arguments.scope == "session":
                     requirement.pop("scope", None)
@@ -488,8 +572,9 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
                 requirement.pop("expires_when", None)
             elif arguments.expires_when is not None:
                 requirement["expires_when"] = arguments.expires_when
-        data["session"]["updated_at"] = utc_now()
-        data["response_review"] = {"results": []}
+            if requirement == previous:
+                return {"id": requirement_id}
+        mark_requirements_changed(data)
         return {"id": requirement_id}
 
     return mutate(arguments.file, "requirements", operation, arguments)
@@ -500,8 +585,7 @@ def remove_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
         require_session(data, arguments.session_id, arguments.project_root)
         find_item(data["requirements"], arguments.id, "要求")
         data["requirements"] = [item for item in data["requirements"] if item["id"] != arguments.id]
-        data["session"]["updated_at"] = utc_now()
-        data["response_review"] = {"results": []}
+        mark_requirements_changed(data)
         return {"removed": arguments.id}
 
     return mutate(arguments.file, "requirements", operation, arguments)
@@ -522,12 +606,15 @@ def review_requirements(arguments: argparse.Namespace) -> dict[str, Any]:
 
     def operation(data: Any) -> Any:
         require_session(data, arguments.session_id, arguments.project_root)
+        revision = getattr(arguments, "revision", None)
+        if revision is not None and revision != requirements_revision(data):
+            raise StateError("会话要求已变更或会话不匹配，请重新加载并复核")
         data["response_review"] = {
             "reviewed_at": utc_now(),
             "results": sorted(results, key=lambda item: item.get("requirement_id", "") if isinstance(item, dict) else ""),
         }
-        data["session"]["updated_at"] = utc_now()
-        return {"reviewed": len(results)}
+        normalize_development_requirements(data)
+        return {"reviewed": len(results), "revision": requirements_revision(data)}
 
     return mutate(arguments.file, "requirements", operation, arguments)
 

@@ -52,27 +52,27 @@ python3 <共享Skill>/scripts/update_skill.py check
 
 ## 默认 MCP 模式
 
-新项目和明确迁移的项目默认使用 MCP，详细规则见 `<共享Skill>/references/mcp-service.md`。宿主尚未配置时应明确提示一次性接入，不得静默改用 CLI 写入。服务启动、保活、停止和更新由宿主或系统服务负责，Agent 不执行服务启动脚本。会话恢复时调用 `workflow.bootstrap`，正常协调使用 MCP 工具，答复或提交前调用 `workflow.checkpoint`。
+新项目和明确迁移的项目默认使用 MCP，详细规则见 `<共享Skill>/references/mcp-service.md`。宿主尚未配置时应明确提示一次性接入，不得静默改用 CLI 写入。服务启动、保活、停止和更新由宿主或系统服务负责，Agent 不执行服务启动脚本。按下方每轮流程恢复、记录和验证。
 
 既有 CLI 项目不自动迁移。服务不可用时不得自动改用 CLI 写入另一套状态；只读查询可降级，写入失败应报告。禁止自动合并两种模式的状态。
 
 ## 每轮维护要求
 
-1. 收到消息后、实质处理前读取 `requirements.yml` 和 `questions.yml`。使用宿主会话目录或 `AGENT_WORKFLOW_SESSION_DIR`，核对会话 ID 和项目根目录。
-2. 记录明确要求、禁止项、修改和取消内容。取消或到期即删除，ID 不复用；临时要求注明范围和失效条件。建议不得冒充用户要求。
-3. 文件只存项目外的当前会话目录，并在会话中提供入口。没有可用目录时说明缺口，不得写入项目。
-4. 答复前复核要求与实际行为；先修正，无法满足则说明要求、原因和缺口。只留本轮结果，不存隐藏思维、凭证或无关聊天。
+1. 每条用户消息到达后、实质处理前，先恢复当前会话。MCP 以项目根目录为 `project` 调用 `workflow.bootstrap`，读取本会话有效要求、`revision`、开放问题和待落实决定。核实旧短名归属后，按 MCP 文档显式绑定并核对编号映射。先处理恢复结果中的 `task_reference_conflicts`，再按任务编号开展工作。CLI 读取会话目录中的 `requirements.yml` 和 `questions.yml`，核对会话 ID 和项目根目录，使用 `questions list --active` 查看待处理问题。没有可用的会话状态入口时说明缺口，状态不写进项目。
+2. 行动前记录本轮新增或修改的交付物、范围、禁止项和明确验收条件。MCP 使用 `requirements.upsert`／`requirements.remove`，CLI 使用同名状态命令。修改沿用原 ID，取消或到期即删除，临时要求注明失效条件。将用户给出的验收条件与执行它的任务关联，建议经用户采纳后才记为要求。
+3. 跟进已有回答。决策回答改变要求或验收条件时，先写回相应要求和任务，或记录实际执行结果，再标记 `applied`。相关任务按需读取本会话的背景回答。只有用户明确要求沿用其他会话的要求或决定时，才通过 `requirements.inherit` 引用条目并保存来源。CLI 模式也须记录来源说明。新会话重新验证。
+4. 交付答复或提交前，以当前要求列表逐条核对本轮实际证据。每项写 `met`、`unmet` 或 `not_applicable` 和具体证据。成功用实际测试结果、产出或查证事实支持；不适用说明为什么超出本轮范围；未满足记录原因并在交付时指出缺口。MCP 将本轮结果、`project_root` 和取证时的 `revision` 一起传给 `workflow.checkpoint`，CLI 运行 `requirements review`。有遗漏、检查失败或 `unmet` 时先修正重验，无法修正则明确报告。仅提问或报告进度时按当前状态回复，交付时重新取证。
 
 ## 不确定时先问
 
-能通过源码、文档或工具核验的问题先自行核验。只有缺口会影响目标、权限、安全或结果正确性时才询问用户，不替用户猜测。一次只问一个关键问题，提供建议或明确选项；不受影响的工作继续执行。
+先用现有要求、术语、设计决定、源码和测试核对用户描述。遇到含糊术语、实现与描述冲突或验收边界不清时，用一个具体场景检验可能的解释。能查证的直接查证；只有剩余分歧会改变目标、授权、安全、实现边界或验收结果时才问用户。优先问会决定其他分支的一个问题，说明已查到的事实、这个决定会改变什么，以及建议选法和理由。独立工作可继续。
 
 以最少打扰为原则。用户已明确授权、验收或范围时，不重复确认，不要求二次确认；同一指令同时表达成果肯定和提交等操作授权且范围清楚时，可分别作为验收和授权依据，不拆成多轮，但不得从成果肯定推断额外授权。常规提交沿用原始授权时为零次额外确认，否则最多请求一次。能合并为一次关键决策的相关问题不拆问，已有 open 问题不重复提出。后台检查与维护成功时不额外打扰，任务结果和异常仍清楚说明。
 
-提问前把问题、原因和必要上下文写入会话 `questions.yml`，并区分 `decision` 与 `context`。决策回答落实到要求、任务或操作后标记 applied；上下文回答作为可复用背景保留，可修订且不需要 applied。恢复时读取 open 和未落实的 decision，相关任务按需读取 context 回答。已落实或取消的记录最多保留 20 条，open、未落实 decision 和 context 回答不自动删除。
+提问前记录 `decision` 或 `context`、原因、必要上下文和相关会话要求 ID。MCP 用 `questions.ask`／`questions.answer`／`questions.apply`，问题默认只归当前会话，回答工具须传入该会话 ID。CLI 写入会话 `questions.yml`，已落实或取消的记录最多保留 20 条。回答用于落实的选 `decision`，作为可复用背景的选 `context`。
 
 ```bash
-python3 <共享Skill>/scripts/session_questions.py ask --file <会话目录/questions.yml> --session-id <ID> --project-root <项目根目录> --kind <decision|context> --question <问题> --reason <需要用户决定的原因>
+python3 <共享Skill>/scripts/session_questions.py ask --file <会话目录/questions.yml> --session-id <ID> --project-root <项目根目录> --kind <decision|context> --question <问题> --reason <需要用户决定的原因> [--context <必要上下文>] [--requirement-id <REQ-ID>]
 python3 <共享Skill>/scripts/session_questions.py answer --file <会话目录/questions.yml> --session-id <ID> --project-root <项目根目录> --id <Q-ID> --answer <回答>
 python3 <共享Skill>/scripts/session_questions.py apply --file <会话目录/questions.yml> --session-id <ID> --project-root <项目根目录> --id <Q-ID>
 python3 <共享Skill>/scripts/session_questions.py list --file <会话目录/questions.yml> --active
@@ -83,7 +83,7 @@ python3 <共享Skill>/scripts/session_questions.py list --file <会话目录/que
 1. 读取 `.todos.yml`，登记实际任务；无新任务不制造记录。
 2. 状态只能 `todo → working → done → accepted`。开工前进入 `working`，验证后进入 `done`；用户肯定对应成果后即可进入 `accepted`，并记录对应原话或事实作为验收依据。用户未肯定或未回应时保留 `done`，不得自动验收，`clean-accepted` 不清理它。
 3. 开工前所有直接依赖必须为 `done` 或 `accepted`；拒绝循环依赖。仍被依赖的任务不得普通删除，`clean-accepted` 可清理已验收任务及其已满足依赖。
-4. 分别记录执行者与开始时间、完成时间与验证证据、验收时间与用户依据。阻塞原因独立记录。
+4. 分别记录执行者与开始时间、完成时间与验证证据、验收时间与用户依据。MCP 等待用户或外部结果时，用 `tasks.release` 记录原因并释放认领。条件满足后清除阻塞，再按 ID 认领。
 5. 用户取消的任务直接删除。用户准许提交时，每次 `git commit` 前先把本次提交覆盖的 `done` 逐项转为 `accepted`，以用户准许提交的原话或事实作为验收依据，不得验收无关旧任务；再删除全部 `accepted`，校验 YAML 和森林。该操作不清空审计，审计保留或删除按 `<共享Skill>/references/paths.md` 的生命周期规则执行。
 6. 旧 `done` 是待确认队列，不是历史档案。会话恢复时静默核对，提交前集中复核：有用户肯定或准许提交证据的补转 `accepted` 后清理；仍待确认或证据不足的保留；明确取消的删除，仍被依赖时先处理依赖关系。不得仅凭 Git 已提交、任务年龄或数量推断验收或删除。需要用户处理多项时，一次列出 ID、标题和完成时间，支持批量回答，不逐轮逐条追问；数量和时间只用于提醒。
 

@@ -1,8 +1,10 @@
+import sqlite3
 import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "lucid-workflow" / "scripts"
@@ -47,8 +49,8 @@ class CoordinationExperiments(unittest.TestCase):
         return self.coordinator.claim_next(self.project, agent, session)
 
     def complete(self, agent_index, task_id):
-        agent, _ = self.agents[agent_index]
-        self.coordinator.complete(self.project, agent, task_id, "模拟验证通过")
+        agent, session = self.agents[agent_index]
+        self.coordinator.complete(self.project, agent, task_id, "模拟验证通过", session)
 
     def add_task(self, title, dependencies=None, write_scope=""):
         return self.coordinator.add_task(
@@ -196,15 +198,15 @@ class CoordinationExperiments(unittest.TestCase):
         task_id = self.add_task("可恢复任务")
         self.assertEqual(self.claim(0), task_id)
         self.clock.advance(10)
-        self.coordinator.heartbeat(self.project, "A", task_id)
+        self.coordinator.heartbeat(self.project, "A", task_id, "session-a")
         self.clock.advance(20)
         self.assertIsNone(self.claim(1))
         self.clock.advance(11)
         self.assertEqual(self.claim(1), task_id)
         with self.assertRaises(LeaseLost):
-            self.coordinator.complete(self.project, "A", task_id, "过期写入")
+            self.coordinator.complete(self.project, "A", task_id, "过期写入", "session-a")
         with self.assertRaises(LeaseLost):
-            self.coordinator.heartbeat(self.project, "A", task_id)
+            self.coordinator.heartbeat(self.project, "A", task_id, "session-a")
         self.complete(1, task_id)
         task = self.task(task_id)
         self.assertEqual(task["status"], "done")
@@ -213,27 +215,91 @@ class CoordinationExperiments(unittest.TestCase):
         self.assertEqual(len(expired), 1)
         self.assertEqual(expired[0]["agent"], "A")
 
-    def test_project_answer_is_shared_by_three_sessions(self):
-        question_id = self.coordinator.ask_question(self.project, "session-a", "采用哪种存储？")
-        duplicate = self.coordinator.ask_question(self.project, "session-b", "采用哪种存储？")
-        self.assertEqual(duplicate, question_id)
-        for _, session in self.agents:
-            questions = self.coordinator.questions(self.project, session)
-            self.assertEqual(len(questions), 1)
-            self.assertEqual(questions[0]["status"], "open")
-        self.coordinator.answer_question(self.project, question_id, "项目外 SQLite")
-        answered_duplicate = self.coordinator.ask_question(self.project, "session-c", "采用哪种存储？")
-        self.assertEqual(answered_duplicate, question_id)
-        for _, session in self.agents:
-            question = self.coordinator.questions(self.project, session)[0]
-            self.assertEqual(question["status"], "answered")
-            self.assertEqual(question["answer"], "项目外 SQLite")
-        private = self.coordinator.ask_question(
-            self.project, "session-b", "当前会话的临时选择", scope="session"
-        )
-        self.assertFalse(any(q["id"] == private for q in self.coordinator.questions(self.project, "session-a")))
-        self.assertTrue(any(q["id"] == private for q in self.coordinator.questions(self.project, "session-b")))
-        self.assertFalse(any(q["id"] == private for q in self.coordinator.questions(self.project, "session-c")))
+    def test_questions_with_identical_text_are_separate_by_session(self):
+        first = self.coordinator.ask_question(self.project, "session-a", "采用哪种存储？")
+        second = self.coordinator.ask_question(self.project, "session-b", "采用哪种存储？")
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.coordinator.ask_question(self.project, "session-a", "采用哪种存储？"), first)
+        with self.assertRaises(CoordinationError):
+            self.coordinator.answer_question(self.project, first, "项目外 SQLite", "session-b")
+        self.coordinator.answer_question(self.project, first, "项目外 SQLite", "session-a")
+        self.assertEqual(self.coordinator.questions(self.project, "session-a")[0]["answer"], "项目外 SQLite")
+        self.assertIsNone(self.coordinator.questions(self.project, "session-b")[0]["answer"])
+        self.assertEqual(self.coordinator.questions(self.project, "session-c"), [])
+
+    def test_existing_question_database_preserves_answers_for_source_lookup(self):
+        legacy = self.base / "legacy.sqlite"
+        connection = sqlite3.connect(legacy)
+        try:
+            connection.executescript("""
+                CREATE TABLE questions (
+                    project TEXT NOT NULL, id TEXT NOT NULL, session_id TEXT NOT NULL,
+                    scope TEXT NOT NULL, question TEXT NOT NULL, status TEXT NOT NULL, answer TEXT,
+                    PRIMARY KEY (project, id)
+                );
+                INSERT INTO questions VALUES (
+                    'project', 'Q-001', 'session-a', 'project', '是否共享？', 'answered', '共享'
+                );
+            """)
+        finally:
+            connection.close()
+
+        for _ in range(2):
+            upgraded = Coordinator(legacy)
+            self.assertEqual(upgraded.questions(self.project, "session-b"), [])
+            question = upgraded.source_question(self.project, "session-a", "Q-001")
+            self.assertEqual(question["kind"], "context")
+            self.assertEqual(question["answer"], "共享")
+            with self.assertRaises(CoordinationError):
+                upgraded.apply_question(self.project, "session-b", question["id"])
+
+    def test_binding_two_legacy_queues_preserves_dependencies_and_avoids_stale_id_writes(self):
+        root = str(self.project_root)
+        canonical = self.coordinator.add_task(root, "规范队列任务", ["验收"])
+        before = self.add_task("旧队列前置")
+        after = self.add_task("旧队列后续", dependencies=[before])
+        question = self.coordinator.ask_question(self.project, "session-a", "兼容？", scope="project")
+        self.coordinator.answer_question(self.project, question, "兼容旧行为", "session-a")
+        self.assertEqual(canonical, before)
+        self.assertEqual(self.claim(0, before), before)
+        with self.assertRaises(CoordinationError):
+            self.coordinator.bind_project(root, [self.project])
+        self.complete(0, before)
+        moves = self.coordinator.bind_project(root, [self.project])[self.project]
+        self.assertEqual(self.coordinator.bind_project(root, [self.project])[self.project], moves)
+        self.assertEqual(self.coordinator.tasks(root), self.coordinator.tasks(self.project))
+        self.assertEqual(len(self.coordinator.tasks(root)), 3)
+        with self.assertRaises(CoordinationError):
+            self.claim(1, before)
+        self.assertEqual(self.coordinator.claim(root, moves[after], "B", "session-b"), moves[after])
+        self.assertEqual(self.coordinator.questions(root, "session-b"), [])
+        self.assertEqual(self.coordinator.source_question(root, "session-a", moves[question])["answer"], "兼容旧行为")
+        self.assertIn(self.project, {event["project"] for event in self.coordinator.events(root)})
+
+    def test_waiting_task_releases_lease_and_preserves_independent_work(self):
+        first = self.add_task("等待用户", write_scope="shared")
+        another = self.add_task("独立推进", write_scope="shared")
+        self.assertEqual(self.claim(0, first), first)
+        with self.assertRaises(LeaseLost):
+            self.coordinator.release(self.project, "A", first, "session-b", "不能释放其他会话")
+        self.coordinator.release(self.project, "A", first, "session-a", "等待用户答复")
+        self.assertEqual(self.task(first)["blocked_reason"], "等待用户答复")
+        self.assertEqual(self.coordinator.claim_result(self.project, "B", "session-b", task_id=first)["reason"], "blocked")
+        self.assertEqual(self.coordinator.claim(self.project, another, "A", "session-b"), another)
+        self.coordinator.set_blocked(self.project, first, None)
+        self.assertEqual(self.coordinator.claim_result(self.project, "A", "session-a", task_id=first)["reason"], "write_scope_busy")
+        self.coordinator.complete(self.project, "A", another, "已验证", "session-b")
+        self.assertEqual(self.claim(0, first), first)
+
+    def test_lease_events_roll_without_losing_task_history(self):
+        task = self.add_task("长期工作")
+        self.assertEqual(self.claim(0, task), task)
+        with patch("coordination.core.EVENT_LIMIT", 3):
+            for _ in range(6):
+                self.coordinator.heartbeat(self.project, "A", task, "session-a")
+        self.complete(0, task)
+        self.assertEqual([event["action"] for event in self.coordinator.events(self.project)],
+                         ["task_added", "heartbeat", "heartbeat", "heartbeat", "done"])
 
     def test_commit_acceptance_is_scoped_and_audited(self):
         task_ids = [self.add_task(f"成果 {index}") for index in range(3)]
@@ -256,11 +322,11 @@ class CoordinationExperiments(unittest.TestCase):
     def test_invalid_transition_and_cross_project_write_are_rejected(self):
         task_id = self.add_task("保护状态")
         with self.assertRaises(CoordinationError):
-            self.coordinator.complete(self.project, "A", task_id, "提前完成")
+            self.coordinator.complete(self.project, "A", task_id, "提前完成", "session-a")
         self.assertEqual(self.task(task_id)["status"], "todo")
         self.assertEqual(self.claim(0), task_id)
         with self.assertRaises(CoordinationError):
-            self.coordinator.complete("other-project", "A", task_id, "跨项目写入")
+            self.coordinator.complete("other-project", "A", task_id, "跨项目写入", "session-a")
         self.assertEqual(self.task(task_id)["status"], "working")
         self.complete(0, task_id)
         with self.assertRaises(CoordinationError):

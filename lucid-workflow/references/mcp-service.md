@@ -2,7 +2,7 @@
 
 ## 当前状态
 
-新项目和明确迁移的项目默认推荐使用 MCP。Lucid Workflow 已包含单实例 MCP 协调服务，提供真实 Streamable HTTP 工具、项目外事务状态、多 Agent 原子认领、租约接管和共享项目级回答。既有 CLI 项目保持原状，不自动迁移。
+新项目和明确迁移的项目默认推荐使用 MCP。Lucid Workflow 已包含单实例 MCP 协调服务，提供真实 Streamable HTTP 工具、项目外事务状态、多 Agent 原子认领、租约接管和按会话隔离的问答。既有 CLI 项目保持原状，不自动迁移。
 
 当前实现仍属于预览，不代表真实宿主已经注册、自动启动或获得自动唤醒能力。默认推荐不等于可以跳过宿主接入与验收。
 
@@ -63,25 +63,51 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 | 工具组 | 入口与职责 |
 | --- | --- |
-| 会话与检查点 | `workflow.bootstrap` 恢复要求、任务和开放问题；`workflow.status` 查询状态；`workflow.checkpoint` 按明确用户证据验收并清理对应任务 |
-| 要求 | `requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`，复用现有 YAML 校验、锁和审计 |
-| 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
-| 问题 | `questions.ask`、`questions.answer`、`questions.list`；项目级完全重复提问复用原记录 |
+| 会话与检查点 | `workflow.bootstrap` 恢复要求、任务、开放问题和待落实决定。`workflow.status` 查询状态。`workflow.bind_project` 合并已知项目别名。`workflow.checkpoint` 保存本轮要求复核结果，并按明确用户证据验收和清理待办 |
+| 要求 | `requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`、`requirements.inherit`，复用现有 YAML 校验、锁和审计 |
+| 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.release`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
+| 问题 | `questions.ask`、`questions.answer`、`questions.apply`、`questions.list`。同一会话内同类型和同文本的问题复用原记录 |
 | Forest | `forest.locate` 定向返回文件、模块和行号；`forest.validate` 执行现有结构检查 |
 | 透明审计 | `events.list` 查询协调事件，不重复保存完整验收原话 |
 
 所有工具使用明确的输入、输出类型和结构化结果。任务创建必须有非空 `acceptance_criteria`，完成必须有验证证据，验收必须有用户证据和明确任务范围。
 
-任务只允许 `todo → working → done → accepted`。持有有效租约的执行者才能续期或完成；过期任务可被接管，旧执行者随后写入会被拒绝。依赖为 `done` 或 `accepted` 后，后续任务自动具备认领条件。相同非空 `write_scope` 的活跃任务互斥；当前只实现精确范围字符串，不是完整路径包含分析。
+### 项目标识与现有任务
 
-- 已知任务 ID 时，调用 `tasks.claim(project, task_id, agent, session_id)`。成功返回 `{"task_id": "TASK-002"}`；目标不存在、不可认领或该执行者在同一项目已有另一项有效认领时，返回 `{"task_id": null}`，不改领其他任务。执行者重试认领自己仍持有的同一任务时，返回该 ID，不延长租约。
-- 按队列取任务时，调用 `tasks.claim_next(project, agent, session_id)`。执行者已有有效认领时返回该任务，否则按 ID 顺序认领第一项符合条件的任务；没有符合条件的任务时返回 `{"task_id": null}`。
+项目的规范标识是解析后的绝对根目录。新会话调用 `workflow.bootstrap` 时，`project` 与 `project_root` 使用同一根目录。
+
+如果同一项目过去使用过短名，先核实短名所属项目，再调用 `workflow.bind_project(project_root, legacy_aliases)`。`workflow.bootstrap` 只读取规范根目录或已绑定的别名。绑定事务合并任务、依赖和问答，返回 `relocated_ids`，给旧短名下的记录分配新编号。规范队列原有的编号保留。按旧短名查列表会看到合并后的数据。使用规范根目录与新编号处理已迁移记录。旧版共享问答的回答入口仍支持旧短名和旧编号。旧事件保留原始项目标识。v1.4.2 以原始绝对路径登记的旧队列在绑定前仍按原路径访问，以免混淆重复编号。若旧队列仍有有效认领，则先完成或释放任务再绑定。短名已绑定到其他根目录时，服务拒绝再次绑定。上线迁移前备份状态，并在复制的库上核验编号、任务引用和记录数。
+
+`workflow.bootstrap` 和 `requirements.list` 的 `task_reference_conflicts` 会列出尚未确认归属的旧任务编号及迁移候选。冲突会暂停该会话的交付复核。核对归属后，用 `requirements.upsert` 更新该要求的 `task_ids`。用 `<规范根目录>::TASK-001` 明确选择规范队列的编号，用 `<旧别名>::TASK-001` 明确选择旧队列的编号，服务按迁移映射解析该引用。
+
+### 会话与逐条复核
+
+- 每轮开工前调用 `workflow.bootstrap(project, session_id, project_root)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
+- `questions.ask` 保存当前会话的问题、类型、原因、必要背景和关联的会话要求 ID。`kind="decision"` 需要说明不确定性影响什么。`questions.answer` 和 `questions.apply` 校验会话 ID。升级前创建的项目共享问题仍接受旧式回答参数。客户端重新发现工具后，对会话问题传入其所属 `session_id`。先落实决定，再标记 `applied`。
+- 用户明确要求沿用旧记录时，调用 `requirements.inherit(session_id, project_root, source_session_id, source_item_id, user_evidence)`。同一项目的有效要求或已回答问答会在目标会话生成一项要求，附来源会话、原条目编号和用户依据。沿用要求时保留原范围、关联任务与失效条件。复核仍需在目标会话重新做。没有旧编号时，可在原会话查找。迁移过的编号按 `workflow.bind_project` 返回的 `relocated_ids` 查找。
+- 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并执行相同检查。验收须提供明确的任务范围和用户依据。
+- 验收任务时，服务同时核对同一项目各会话中仍关联该任务的任务级要求。这些要求须在所属会话复核为 `met`，编号引用也须明确。更改要求后须重新复核。检查只返回被阻止的任务编号，要求正文仍按会话隔离。服务按项目登记会话归属，验收只读取该项目的要求文件。该项目已登记的要求文件缺失或损坏时，须恢复文件后再验收。旧会话在启动时登记。如果旧文件连会话 ID 或项目根目录都无法确认，服务暂停验收，直到文件恢复到可确认归属的状态。
+- 普通状态检查可以省略交付参数，此时 `requirements_passed` 为 `null`。请求由检查点验收任务时必须一并提交有效复核。验收和清理在同一个任务事务中执行。清理失败会回滚任务状态和验收事件，故障解除后可重试。
+
+### 任务认领与暂停
+
+- 已知任务 ID 时用 `tasks.claim`。从队列取候选时用 `tasks.claim_next`。同一项目中，每个执行者在每个会话最多持有一项有效认领。无法认领时返回空 `task_id` 和 `reason`。常见原因是 `executor_busy`、`not_found`、`already_claimed`、`blocked`、`dependency_pending`、`write_scope_busy`、`no_eligible_tasks`。
+- 默认认领有效期为 120 秒。长操作调用 `tasks.heartbeat` 续期。续期和完成均要求认领所用的 `agent` 和 `session_id`。过期后重新认领再提交。相同非空 `write_scope` 互斥。
+- 等待用户或外部结果前调用 `tasks.release(project, agent, task_id, session_id, reason)`。任务返回带阻塞原因的 `todo` 并释放认领。条件满足后，用 `tasks.set_blocked` 清除原因，再按 ID 认领。依赖完成前任务继续等待。
+
+### 分页与保留
+
+`tasks.list`、`questions.list`、`events.list` 默认每页 50 条，可请求 1 至 100 条。有下一页时将 `next_after` 作为下一次的 `after`。会话恢复只返回活跃待办和当前会话待处理问题，使用 `next_task_after`、`next_question_after` 翻页。已完成待验收任务通过 `tasks.list` 读取。
+
+- 每个项目保留最近 1,000 条认领、续期和过期事件。任务与问答状态变更记录继续保留。要求审计仍按会话滚动保留。
+- Forest 缓存在查询后清理，淘汰 30 天未使用的文件，并按最近使用顺序将总量控制在 64 MiB。服务自身的 Uvicorn 和 MCP 运行期错误写入 `service.log`，以 1 MiB 轮转，保留 3 份旧日志。后台启动器把启动输出写入 `startup.log`。由系统服务接管的 stdout 和 stderr 由宿主配置保留规则。
+- 保存会话要求、确认决定和待验收任务以支持显式引用与人工验收。这些长期记录仍会累积。用户确认已验收任务可按既有入口清理，历史会话保留期限由用户指定。
 
 ## 项目内外文件边界
 
 服务状态目录包含：
 
-- `coordination.sqlite`：任务、依赖、问题、计数器和事件；
+- `coordination.sqlite`：任务、依赖、问题、计数器、事件和要求会话的项目归属；
 - `sessions/<会话哈希>/requirements.yml` 及现有要求审计和锁；
 - `cache/<项目哈希>.sqlite`：Forest 派生缓存；
 - `service.lock`、`endpoint.json`、`service.log`；
@@ -96,6 +122,8 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 ## 更新与异常
 
 更新服务代码或依赖后，需要受控停止并重新启动，再让客户端重新发现；不能假设运行中的进程已经热更新。常规检查与协调成功保持静默，启动失败、健康检查失败、租约异常、范围冲突和需要用户决定时必须可见。
+
+从 v1.4.2 升级时，先备份服务状态，更新服务后刷新宿主的工具定义，再传入新版工具要求的参数。要求文件沿用 v1.4.2 的字段。若已经执行别名绑定，回退协调状态时一并恢复绑定前的 SQLite 与会话文件快照，并先保存在新版期间新增的工作记录。
 
 ## 尚未覆盖
 

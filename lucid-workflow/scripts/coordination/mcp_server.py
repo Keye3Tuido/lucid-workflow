@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
@@ -14,15 +16,22 @@ from mcp.server.mcpserver import MCPServer
 from check_doc_forest import check_forest
 from forest_context import find_context
 from state_files import (
+    inheritance_quote,
     initialize_requirements,
     load_valid,
     remove_requirement,
     require_session,
+    requirements_revision,
     review_requirements,
     upsert_requirement,
+    StateError,
 )
+from yaml_common import YamlError, file_lock, load_yaml, parse_yaml
 
-from .core import Coordinator
+from .core import LEASE_SECONDS, PAGE_SIZE, CoordinationError, Coordinator, page_limit
+
+CACHE_LIMIT = 64 * 1024 * 1024
+CACHE_MAX_IDLE = 30 * 86400
 
 
 class TaskCreated(TypedDict):
@@ -31,6 +40,7 @@ class TaskCreated(TypedDict):
 
 class ClaimResult(TypedDict):
     task_id: str | None
+    reason: str | None
 
 
 class OperationResult(TypedDict):
@@ -43,6 +53,7 @@ class RemovedResult(TypedDict):
 
 class TasksResult(TypedDict):
     tasks: list[dict[str, Any]]
+    next_after: str | None
 
 
 class QuestionCreated(TypedDict):
@@ -51,10 +62,12 @@ class QuestionCreated(TypedDict):
 
 class QuestionsResult(TypedDict):
     questions: list[dict[str, Any]]
+    next_after: str | None
 
 
 class EventsResult(TypedDict):
     events: list[dict[str, Any]]
+    next_after: int | None
 
 
 class StatusResult(TypedDict):
@@ -62,10 +75,13 @@ class StatusResult(TypedDict):
     service_version: str
     tasks: list[dict[str, Any]]
     open_questions: int
+    next_task_after: str | None
 
 
 class DocumentResult(TypedDict):
     document: dict[str, Any]
+    revision: str
+    task_reference_conflicts: list[dict[str, Any]]
 
 
 class MutationResult(TypedDict):
@@ -82,18 +98,51 @@ class BootstrapResult(TypedDict):
     requirements: dict[str, Any]
     tasks: list[dict[str, Any]]
     open_questions: list[dict[str, Any]]
+    unapplied_decisions: list[dict[str, Any]]
+    revision: str
+    next_task_after: str | None
+    next_question_after: str | None
+    task_reference_conflicts: list[dict[str, Any]]
 
 
 class CheckpointResult(TypedDict):
     tasks: list[dict[str, Any]]
     open_questions: list[dict[str, Any]]
     cleaned: list[str]
+    requirements_passed: bool | None
+    next_task_after: str | None
+    next_question_after: str | None
+    unapplied_decisions: list[dict[str, Any]]
+
+
+class AliasResult(TypedDict):
+    project: str
+    relocated_ids: dict[str, dict[str, str]]
+
+
+def next_page(rows: list[dict], limit: int, key: str = "id") -> Any:
+    return rows[limit - 1][key] if len(rows) > limit else None
+
+
+def prune_cache(directory: Path, now: float) -> None:
+    caches = []
+    for path in directory.iterdir():
+        if re.fullmatch(r"[0-9a-f]{64}\.sqlite", path.name) and path.is_file() and not path.is_symlink():
+            stat = path.stat()
+            caches.append((stat.st_mtime, stat.st_size, path))
+    total = sum(size for _, size, _ in caches)
+    for updated, size, path in sorted(caches):
+        if total <= CACHE_LIMIT and now - updated <= CACHE_MAX_IDLE:
+            break
+        path.unlink()
+        path.with_name(f".{path.name}.lock").unlink(missing_ok=True)
+        total -= size
 
 
 def create_server(
     database: Path,
     *,
-    lease_seconds: float = 30,
+    lease_seconds: float = LEASE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
 ) -> MCPServer:
     coordinator = Coordinator(database, lease_seconds=lease_seconds, clock=clock)
@@ -105,10 +154,54 @@ def create_server(
         log_level="ERROR",
     )
     state_directory = database.parent
+    project_binding_lock = state_directory / "project-binding"
+    sessions_directory = state_directory / "sessions"
+
+    def session_key(session_id: str) -> str:
+        return hashlib.sha256(session_id.encode("utf-8")).hexdigest()
 
     def requirements_path(session_id: str) -> Path:
-        session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()
-        return state_directory / "sessions" / session_key / "requirements.yml"
+        if not session_id.strip():
+            raise ValueError("session_id 必须是非空字符串")
+        return sessions_directory / session_key(session_id) / "requirements.yml"
+
+    def legacy_session_project(path: Path) -> str:
+        try:
+            document = load_yaml(path)
+        except YamlError:
+            # The legacy writer stores the session header before requirements and review results.
+            header, marker, _ = path.read_bytes().partition(b"\nnext_requirement_number:")
+            if not marker:
+                raise
+            document = parse_yaml(header.decode("utf-8"), path)
+        session = document.get("session") if isinstance(document, dict) else None
+        session_id = session.get("id") if isinstance(session, dict) else None
+        project = session.get("project_root") if isinstance(session, dict) else None
+        if (not isinstance(session_id, str) or not session_id.strip()
+                or session_key(session_id) != path.parent.name
+                or not isinstance(project, str) or not Path(project).is_absolute()):
+            raise StateError("旧会话缺少有效的项目归属")
+        return project
+
+    def index_legacy_sessions(paths: set[Path]) -> set[Path]:
+        unresolved = set()
+        for path in sorted(paths):
+            try:
+                project = legacy_session_project(path)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                unresolved.add(path)
+                continue
+            coordinator.register_requirement_session(path.parent.name, project)
+        return unresolved
+
+    with file_lock(project_binding_lock):
+        registered = coordinator.requirement_session_keys()
+        unresolved_sessions = index_legacy_sessions({
+            path for path in sessions_directory.glob("*/requirements.yml")
+            if path.parent.name not in registered
+        })
 
     def project_path(project_root: str) -> Path:
         path = Path(project_root)
@@ -119,21 +212,106 @@ def create_server(
             raise ValueError("项目根目录不存在或不是目录")
         return root
 
-    def read_requirements(session_id: str, project_root: str) -> tuple[Path, Path, dict[str, Any]]:
+    def read_requirements(
+        session_id: str, project_root: str, *, create: bool = True,
+    ) -> tuple[Path, Path, dict[str, Any]]:
         root = project_path(project_root)
         path = requirements_path(session_id)
         if not path.exists():
-            initialize_requirements(
-                Namespace(
+            if not create:
+                raise ValueError("来源会话没有要求记录")
+            if coordinator.requirement_session_project(path.parent.name) is not None and not path.is_file():
+                raise StateError("已登记的会话要求文件缺失，请恢复文件")
+            try:
+                initialize_requirements(Namespace(
                     file=path,
                     session_id=session_id,
                     project_root=root,
                     command="init",
-                )
-            )
+                ))
+            except StateError:
+                # Another request may have initialized it while we waited for the file lock.
+                if not path.is_file():
+                    raise
         document = load_valid(path, "requirements")
         require_session(document, session_id, root)
+        coordinator.register_requirement_session(path.parent.name, str(root))
         return path, root, document
+
+    def requirement_references(root: Path, document: dict[str, Any]) -> tuple[dict[str, Any], list[dict]]:
+        reviewed_requirements = []
+        conflicts = []
+        for item in document["requirements"]:
+            if "task_ids" in item:
+                resolved = []
+                for reference in item["task_ids"]:
+                    try:
+                        task_id, candidates = coordinator.task_reference(str(root), reference)
+                    except CoordinationError:
+                        task_id, candidates = reference, {}
+                        conflicts.append({"requirement_id": item["id"], "task_id": reference, "candidates": {}})
+                    if candidates:
+                        conflicts.append({"requirement_id": item["id"], "task_id": reference, "candidates": candidates})
+                    resolved.append(task_id)
+                item = {**item, "task_ids": resolved}
+            reviewed_requirements.append(item)
+        return {**document, "requirements": reviewed_requirements}, conflicts
+
+    def check_task_requirements(root: Path, task_ids: list[str]) -> None:
+        selected = set(task_ids)
+        blocked = set()
+        if unresolved_sessions:
+            unresolved_sessions.intersection_update(index_legacy_sessions(unresolved_sessions))
+            if unresolved_sessions:
+                raise StateError("部分旧会话的项目归属无法确认，请恢复其要求文件后重试")
+        for key in sorted(coordinator.requirement_session_keys(str(root))):
+            path = sessions_directory / key / "requirements.yml"
+            try:
+                document = load_valid(path, "requirements")
+            except FileNotFoundError as exc:
+                raise StateError("已登记的会话要求文件缺失，请恢复文件后重试验收") from exc
+            session = document["session"]
+            if session["project_root"] != str(root) or session_key(session["id"]) != key:
+                raise StateError("项目的会话要求文件与登记归属不一致，无法确认任务验收范围")
+            scoped = [item for item in document["requirements"] if item.get("scope") == "task"]
+            if not scoped:
+                continue
+            view, conflicts = requirement_references(root, {"requirements": scoped})
+            reviewed = {
+                row["requirement_id"] for row in document["response_review"]["results"] if row["status"] == "met"
+            }
+            for conflict in conflicts:
+                blocked.update(selected.intersection(conflict["candidates"].values()))
+                # An unresolved qualified reference can still name one of the selected IDs.
+                if not conflict["candidates"]:
+                    blocked.update(selected.intersection([conflict["task_id"].rpartition("::")[2]]))
+            for item in view["requirements"]:
+                if item["id"] not in reviewed:
+                    blocked.update(selected.intersection(item["task_ids"]))
+        if blocked:
+            raise ValueError("所选任务的关联要求尚未在所属会话通过复核或存在未确认引用：" + ", ".join(sorted(blocked)))
+
+    def delivery_review(
+        project: str, session_id: str, project_root: str, revision: str,
+        results: list[dict[str, Any]], task_ids: list[str] | None, evidence: str, *, cleanup: bool,
+    ) -> tuple[bool, list[str]]:
+        with file_lock(project_binding_lock):
+            root = project_path(project_root)
+            if coordinator.project_key(project) != str(root):
+                raise ValueError("请先恢复会话并使用返回的项目根目录")
+            review = review_current_requirements(session_id, project_root, results, revision)
+            passed = all(result["status"] != "unmet" for result in results)
+            if not passed or not task_ids or not evidence.strip():
+                return passed, []
+            path = requirements_path(session_id)
+            with file_lock(path):
+                current = load_valid(path, "requirements")
+                if requirements_revision(current) != review["revision"]:
+                    raise ValueError("复核后要求已变更，请重新复核再验收")
+                if any(result["status"] == "unmet" for result in current["response_review"]["results"]):
+                    return False, []
+                check_task_requirements(root, task_ids)
+                return True, coordinator.accept(project, task_ids, evidence, cleanup=cleanup)
 
     @server.tool(name="tasks.add", structured_output=True)
     def add_task(
@@ -148,22 +326,30 @@ def create_server(
 
     @server.tool(name="tasks.claim", structured_output=True)
     def claim(project: str, task_id: str, agent: str, session_id: str) -> ClaimResult:
-        """Claim the specified task, or return a null task_id if it cannot be claimed."""
-        return {"task_id": coordinator.claim(project, task_id, agent, session_id)}
+        """Claim a specified task, or return a null task_id with the reason."""
+        return coordinator.claim_result(project, agent, session_id, task_id=task_id)
 
     @server.tool(name="tasks.claim_next", structured_output=True)
     def claim_next(project: str, agent: str, session_id: str) -> ClaimResult:
         """Return the agent's active task or claim the next eligible task by ID order."""
-        return {"task_id": coordinator.claim_next(project, agent, session_id)}
+        return coordinator.claim_result(project, agent, session_id)
 
     @server.tool(name="tasks.heartbeat", structured_output=True)
-    def heartbeat(project: str, agent: str, task_id: str) -> OperationResult:
-        coordinator.heartbeat(project, agent, task_id)
+    def heartbeat(project: str, agent: str, task_id: str, session_id: str) -> OperationResult:
+        coordinator.heartbeat(project, agent, task_id, session_id)
         return {"ok": True}
 
     @server.tool(name="tasks.complete", structured_output=True)
-    def complete(project: str, agent: str, task_id: str, verification: str) -> OperationResult:
-        coordinator.complete(project, agent, task_id, verification)
+    def complete(
+        project: str, agent: str, task_id: str, verification: str, session_id: str,
+    ) -> OperationResult:
+        coordinator.complete(project, agent, task_id, verification, session_id)
+        return {"ok": True}
+
+    @server.tool(name="tasks.release", structured_output=True)
+    def release(project: str, agent: str, task_id: str, session_id: str, reason: str) -> OperationResult:
+        """Return a leased task to blocked todo while waiting for a user or outside dependency."""
+        coordinator.release(project, agent, task_id, session_id, reason)
         return {"ok": True}
 
     @server.tool(name="tasks.set_blocked", structured_output=True)
@@ -172,8 +358,17 @@ def create_server(
         return {"ok": True}
 
     @server.tool(name="tasks.accept", structured_output=True)
-    def accept(project: str, task_ids: list[str], evidence: str) -> OperationResult:
-        coordinator.accept(project, task_ids, evidence)
+    def accept(
+        project: str, task_ids: list[str], evidence: str, session_id: str, project_root: str,
+        revision: str, requirement_results: list[dict[str, Any]],
+    ) -> OperationResult:
+        if not task_ids or not evidence.strip():
+            raise ValueError("验收需要明确的任务范围和用户依据")
+        passed, _ = delivery_review(
+            project, session_id, project_root, revision, requirement_results, task_ids, evidence, cleanup=False,
+        )
+        if not passed:
+            raise ValueError("要求复核未通过，任务保留为 done")
         return {"ok": True}
 
     @server.tool(name="tasks.clean_accepted", structured_output=True)
@@ -181,53 +376,96 @@ def create_server(
         return {"removed": coordinator.clean_accepted(project)}
 
     @server.tool(name="tasks.list", structured_output=True)
-    def list_tasks(project: str) -> TasksResult:
-        return {"tasks": coordinator.tasks(project)}
+    def list_tasks(project: str, after: str = "", limit: int = PAGE_SIZE, active: bool = False) -> TasksResult:
+        tasks = coordinator.tasks(project, limit=page_limit(limit) + 1, after=after, active=active)
+        return {"tasks": tasks[:limit], "next_after": next_page(tasks, limit)}
 
     @server.tool(name="questions.ask", structured_output=True)
     def ask_question(
         project: str,
         session_id: str,
         question: str,
-        scope: str = "project",
+        scope: str = "session",
+        kind: str = "context",
+        reason: str = "",
+        context: str = "",
+        requirement_ids: list[str] | None = None,
     ) -> QuestionCreated:
-        return {"question_id": coordinator.ask_question(project, session_id, question, scope)}
+        """Record a user question with its reason, context and relevant session requirement IDs."""
+        if scope != "session" or not session_id.strip():
+            raise ValueError("新问题必须归入当前会话")
+        return {"question_id": coordinator.ask_question(
+            project, session_id, question, scope, kind, reason, context, requirement_ids,
+        )}
 
     @server.tool(name="questions.answer", structured_output=True)
-    def answer_question(project: str, question_id: str, answer: str) -> OperationResult:
-        coordinator.answer_question(project, question_id, answer)
+    def answer_question(project: str, question_id: str, answer: str, session_id: str | None = None) -> OperationResult:
+        """Omitting the session is supported only for legacy project-scoped questions."""
+        coordinator.answer_question(project, question_id, answer, session_id)
+        return {"ok": True}
+
+    @server.tool(name="questions.apply", structured_output=True)
+    def apply_question(project: str, session_id: str, question_id: str) -> OperationResult:
+        """Mark an answered decision after implementing it in a requirement, task or action."""
+        coordinator.apply_question(project, session_id, question_id)
         return {"ok": True}
 
     @server.tool(name="questions.list", structured_output=True)
-    def list_questions(project: str, session_id: str) -> QuestionsResult:
-        return {"questions": coordinator.questions(project, session_id)}
+    def list_questions(
+        project: str, session_id: str, after: str = "", limit: int = PAGE_SIZE, pending: bool = False,
+    ) -> QuestionsResult:
+        questions = coordinator.questions(project, session_id, after=after, limit=page_limit(limit) + 1, pending=pending)
+        return {"questions": questions[:limit], "next_after": next_page(questions, limit)}
 
     @server.tool(name="events.list", structured_output=True)
-    def list_events(project: str) -> EventsResult:
-        return {"events": coordinator.events(project)}
+    def list_events(project: str, after: int = 0, limit: int = PAGE_SIZE) -> EventsResult:
+        events = coordinator.events(project, after=after, limit=page_limit(limit) + 1)
+        return {"events": events[:limit], "next_after": next_page(events, limit, "sequence")}
 
     @server.tool(name="workflow.status", structured_output=True)
-    def status(project: str) -> StatusResult:
-        tasks = coordinator.tasks(project)
+    def status(project: str, session_id: str = "", task_after: str = "") -> StatusResult:
+        tasks = list_tasks(project, after=task_after)
         return {
-            "project": project,
+            "project": coordinator.project_key(project),
             "service_version": server.version,
-            "tasks": tasks,
-            "open_questions": len(
-                [question for question in coordinator.questions(project, "") if question["status"] == "open"]
-            ),
+            "tasks": tasks["tasks"],
+            "next_task_after": tasks["next_after"],
+            "open_questions": coordinator.open_question_count(project, session_id),
         }
 
+    @server.tool(name="workflow.bind_project", structured_output=True)
+    def bind_project(project_root: str, legacy_aliases: list[str]) -> AliasResult:
+        """Unify explicitly identified legacy project keys. Returns the old-to-new ID mappings."""
+        root = str(project_path(project_root))
+        with file_lock(project_binding_lock):
+            return {"project": root, "relocated_ids": coordinator.bind_project(root, legacy_aliases)}
+
     @server.tool(name="workflow.bootstrap", structured_output=True)
-    def bootstrap(project: str, session_id: str, project_root: str) -> BootstrapResult:
-        _, _, document = read_requirements(session_id, project_root)
-        questions = coordinator.questions(project, session_id)
+    def bootstrap(
+        project: str, session_id: str, project_root: str, task_after: str = "", question_after: str = "",
+    ) -> BootstrapResult:
+        """Load current session requirements, open questions and answered decisions still to apply."""
+        canonical = str(project_path(project_root))
+        if coordinator.project_key(project) != canonical:
+            raise ValueError("会话恢复不绑定项目别名。请使用规范根目录，或核实归属后调用 workflow.bind_project")
+        _, root, document = read_requirements(session_id, project_root)
+        view, conflicts = requirement_references(root, document)
+        questions = list_questions(canonical, session_id, after=question_after, pending=True)
+        tasks = list_tasks(canonical, after=task_after, active=True)
         return {
-            "project": project,
+            "project": canonical,
             "service_version": server.version,
-            "requirements": document,
-            "tasks": coordinator.tasks(project),
-            "open_questions": [question for question in questions if question["status"] == "open"],
+            "requirements": view,
+            "revision": requirements_revision(document),
+            "tasks": tasks["tasks"],
+            "next_task_after": tasks["next_after"],
+            "next_question_after": questions["next_after"],
+            "task_reference_conflicts": conflicts,
+            "open_questions": [question for question in questions["questions"] if question["status"] == "open"],
+            "unapplied_decisions": [
+                question for question in questions["questions"]
+                if question["kind"] == "decision" and question["status"] == "answered"
+            ],
         }
 
     @server.tool(name="workflow.checkpoint", structured_output=True)
@@ -236,22 +474,66 @@ def create_server(
         session_id: str,
         task_ids: list[str] | None = None,
         user_evidence: str = "",
+        project_root: str | None = None,
+        requirement_results: list[dict[str, Any]] | None = None,
+        revision: str | None = None,
     ) -> CheckpointResult:
+        """For delivery, supply project_root and fresh evidence for every active requirement."""
+        requirements_passed = None
         cleaned = []
-        if task_ids and user_evidence.strip():
-            coordinator.accept(project, task_ids, user_evidence)
-            cleaned = coordinator.clean_accepted(project)
-        questions = coordinator.questions(project, session_id)
+        if project_root is not None or requirement_results is not None or revision is not None or (task_ids and user_evidence.strip()):
+            if project_root is None or requirement_results is None or not revision:
+                raise ValueError("交付检查需要 project_root、当前 revision 和本轮 requirement_results")
+            requirements_passed, cleaned = delivery_review(
+                project, session_id, project_root, revision, requirement_results, task_ids, user_evidence, cleanup=True,
+            )
+        questions = list_questions(project, session_id, pending=True)
+        tasks = list_tasks(project)
         return {
-            "tasks": coordinator.tasks(project),
-            "open_questions": [question for question in questions if question["status"] == "open"],
+            "tasks": tasks["tasks"],
+            "next_task_after": tasks["next_after"],
+            "next_question_after": questions["next_after"],
+            "open_questions": [question for question in questions["questions"] if question["status"] == "open"],
+            "unapplied_decisions": [
+                question for question in questions["questions"]
+                if question["kind"] == "decision" and question["status"] == "answered"
+            ],
             "cleaned": cleaned,
+            "requirements_passed": requirements_passed,
         }
 
     @server.tool(name="requirements.list", structured_output=True)
     def list_requirements(session_id: str, project_root: str) -> DocumentResult:
-        _, _, document = read_requirements(session_id, project_root)
-        return {"document": document}
+        _, root, document = read_requirements(session_id, project_root)
+        view, conflicts = requirement_references(root, document)
+        return {"document": view, "revision": requirements_revision(document), "task_reference_conflicts": conflicts}
+
+    @server.tool(name="requirements.inherit", structured_output=True)
+    def inherit(
+        session_id: str, project_root: str, source_session_id: str, source_item_id: str, user_evidence: str,
+    ) -> MutationResult:
+        """Explicitly carry an active requirement or answered decision forward without importing its review."""
+        if session_id == source_session_id or not user_evidence.strip():
+            raise ValueError("需要其他来源会话和用户明确沿用的依据")
+        with file_lock(project_binding_lock):
+            path, root, _ = read_requirements(session_id, project_root)
+            entry = {}
+            if source_item_id.startswith("REQ-"):
+                _, _, source = read_requirements(source_session_id, project_root, create=False)
+                entry = next((item for item in source["requirements"] if item["id"] == source_item_id), None)
+                if entry is None:
+                    raise ValueError("来源会话没有这条有效要求")
+                text, polarity = entry["text"], entry.get("polarity")
+            else:
+                question = coordinator.source_question(str(root), source_session_id, source_item_id)
+                text, polarity = f"{question['question']}\n已确认：{question['answer']}", None
+            result = upsert_requirement(Namespace(
+                file=path, session_id=session_id, project_root=root, command="upsert", id=None,
+                text=text, polarity=polarity, scope=entry.get("scope"), task_id=entry.get("task_ids"),
+                expires_when=entry.get("expires_when"),
+                source_quote=inheritance_quote(source_session_id, source_item_id, user_evidence), inherited=True,
+            ))
+        return {"result": result}
 
     @server.tool(name="requirements.upsert", structured_output=True)
     def upsert(
@@ -266,8 +548,8 @@ def create_server(
         expires_when: str | None = None,
     ) -> MutationResult:
         path, root, _ = read_requirements(session_id, project_root)
-        result = upsert_requirement(
-            Namespace(
+        with file_lock(project_binding_lock):
+            result = upsert_requirement(Namespace(
                 file=path,
                 session_id=session_id,
                 project_root=root,
@@ -279,41 +561,47 @@ def create_server(
                 task_id=task_ids,
                 source_quote=source_quote,
                 expires_when=expires_when,
-            )
-        )
+            ))
         return {"result": result}
 
     @server.tool(name="requirements.remove", structured_output=True)
     def remove(session_id: str, project_root: str, requirement_id: str) -> MutationResult:
         path, root, _ = read_requirements(session_id, project_root)
-        result = remove_requirement(
-            Namespace(
+        with file_lock(project_binding_lock):
+            result = remove_requirement(Namespace(
                 file=path,
                 session_id=session_id,
                 project_root=root,
                 command="remove",
                 id=requirement_id,
-            )
-        )
+            ))
         return {"result": result}
 
-    @server.tool(name="requirements.review", structured_output=True)
-    def review(
+    def review_current_requirements(
         session_id: str,
         project_root: str,
         results: list[dict[str, Any]],
-    ) -> MutationResult:
-        path, root, _ = read_requirements(session_id, project_root)
-        result = review_requirements(
+        revision: str,
+    ) -> dict[str, Any]:
+        path, root, document = read_requirements(session_id, project_root)
+        _, conflicts = requirement_references(root, document)
+        if conflicts:
+            raise ValueError("任务引用待确认。请在 requirements.list 查看 task_reference_conflicts")
+        return review_requirements(
             Namespace(
                 file=path,
                 session_id=session_id,
                 project_root=root,
                 command="review",
+                revision=revision,
                 results=json.dumps(results, ensure_ascii=False),
             )
         )
-        return {"result": result}
+
+    @server.tool(name="requirements.review", structured_output=True)
+    def review(session_id: str, project_root: str, results: list[dict[str, Any]], revision: str) -> MutationResult:
+        with file_lock(project_binding_lock):
+            return {"result": review_current_requirements(session_id, project_root, results, revision)}
 
     @server.tool(name="forest.locate", structured_output=True)
     def locate(
@@ -326,15 +614,18 @@ def create_server(
     ) -> ReportResult:
         root = project_path(project_root)
         cache_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
-        report = find_context(
-            root,
-            task,
-            keywords=keywords or [],
-            anchors=paths or [],
-            max_results=max_results,
-            use_cache=not no_cache,
-            cache_path=state_directory / "cache" / f"{cache_key}.sqlite",
-        )
+        cache_path = state_directory / "cache" / f"{cache_key}.sqlite"
+        # A cache can only be evicted after another reader closes its SQLite connection.
+        lock = nullcontext() if no_cache else file_lock(cache_path.parent / "retention")
+        with lock:
+            report = find_context(
+                root, task, keywords=keywords or [], anchors=paths or [], max_results=max_results,
+                use_cache=not no_cache, cache_path=cache_path,
+            )
+            if not no_cache:
+                if cache_path.is_file():
+                    cache_path.touch()
+                prune_cache(cache_path.parent, time.time())
         return {"report": report}
 
     @server.tool(name="forest.validate", structured_output=True)

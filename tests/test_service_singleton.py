@@ -1,12 +1,17 @@
 import asyncio
+import io
 import json
+import logging
+import logging.config
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "lucid-workflow" / "scripts"
@@ -56,6 +61,7 @@ async def exercise_three_clients(url, project):
             {
                 "project": project,
                 "agent": identities[winner][0],
+                "session_id": identities[winner][1],
                 "task_id": task_id,
                 "verification": "三客户端单实例验证通过",
             },
@@ -177,6 +183,33 @@ class ServiceSingletonExperiments(unittest.TestCase):
         self.wait_ready(winner)
         asyncio.run(read_tasks(json.loads(self.endpoint_path.read_text())["url"], self.project))
         self.stop_process(winner)
+
+    def test_runtime_errors_rotate_without_growing_startup_output(self):
+        from coordination import service_process
+
+        class ServerWithRuntimeErrors:
+            def __init__(self, config):
+                self.started = False
+                self.servers = [SimpleNamespace(sockets=[SimpleNamespace(getsockname=lambda: ("127.0.0.1", 1))])]
+
+            async def serve(self):
+                self.started = True
+                for _ in range(120):
+                    logging.getLogger("uvicorn.error").error("runtime diagnostic %s", "x" * 10_000)
+                logging.getLogger("mcp.server").error("MCP runtime diagnostic")
+
+        startup = io.StringIO()
+        try:
+            with redirect_stderr(startup), patch.object(service_process.uvicorn, "Server", ServerWithRuntimeErrors):
+                asyncio.run(service_process.serve(self.state))
+        finally:
+            logging.config.dictConfig(service_process.uvicorn.config.LOGGING_CONFIG)
+        self.assertEqual(len(startup.getvalue()), 0)
+        log = (self.state / "service.log").read_text()
+        self.assertTrue("uvicorn.error" in log)
+        self.assertTrue("MCP runtime diagnostic" in log)
+        self.assertTrue((self.state / "service.log.1").is_file())
+        self.assertLessEqual((self.state / "service.log.1").stat().st_size, 1024 * 1024)
 
 
 if __name__ == "__main__":

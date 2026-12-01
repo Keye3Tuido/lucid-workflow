@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 import tempfile
 import uuid
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import uvicorn
@@ -101,7 +103,14 @@ async def serve(state_directory: Path) -> None:
     instance_id = uuid.uuid4().hex
     endpoint_path = state_directory / "endpoint.json"
     server_task = None
+    handler = None
+    previous_logging = []
     try:
+        handler = RotatingFileHandler(
+            state_directory / "service.log", maxBytes=1024 * 1024, backupCount=3, encoding="utf-8", delay=True,
+        )
+        handler.setLevel(logging.ERROR)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
         mcp = create_server(state_directory / "coordination.sqlite")
         app = mcp.streamable_http_app(json_response=True, stateless_http=True)
         config = uvicorn.Config(
@@ -111,6 +120,12 @@ async def serve(state_directory: Path) -> None:
             log_level="error",
             access_log=False,
         )
+        for name in ("uvicorn", "mcp"):
+            logger = logging.getLogger(name)
+            previous_logging.append((logger, logger.handlers, logger.propagate, logger.level))
+            logger.handlers = [handler]
+            logger.propagate = False
+            logger.setLevel(logging.ERROR)
         http_server = uvicorn.Server(config)
         server_task = asyncio.create_task(http_server.serve())
         for _ in range(100):
@@ -141,6 +156,12 @@ async def serve(state_directory: Path) -> None:
                 await server_task
             except asyncio.CancelledError:
                 pass
+        if handler is not None:
+            for logger, handlers, propagate, level in previous_logging:
+                logger.handlers = handlers
+                logger.propagate = propagate
+                logger.setLevel(level)
+            handler.close()
         remove_own_endpoint(endpoint_path, instance_id)
         lock.release()
 

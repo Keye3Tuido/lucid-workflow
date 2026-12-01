@@ -72,6 +72,11 @@ def load_yaml(path: Path) -> Any:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as exc:
         raise YamlError(f"{path}: 必须使用 UTF-8") from exc
+
+    return parse_yaml(text, path)
+
+
+def parse_yaml(text: str, path: Path) -> Any:
     try:
         for event in yaml.parse(text, Loader=StrictLoader):
             if isinstance(event, yaml.events.AliasEvent) or getattr(event, "anchor", None):

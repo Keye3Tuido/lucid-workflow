@@ -106,10 +106,10 @@ response_review:
 - `polarity`：默认 `required`，禁止项写 `forbidden`。
 - `scope`：默认 `session`，可写 `phase`、`task`、`turn`。
 - `expires_when`：非 session 范围必填。
-- `task_ids`：仅 task 范围使用，至少一项。
-- `source_quote`：仅当 `text` 不能完整代表用户原文时填写；相同则省略。
+- `task_ids`：仅 task 范围使用，至少一项。MCP 支持以 `<项目标识>::TASK-001` 明确任务编号所属的队列。
+- `source_quote`：当 `text` 不能完整代表用户原文时填写。沿用其他会话的条目时，首行保存来源会话、原条目编号和用户依据，更新用户原话时保留首行。
 
-文件须位于项目外；修改时核对会话 ID 和项目根目录。取消或到期即删除，ID 不复用。
+文件须位于项目外；修改时核对会话 ID 和项目根目录。取消或到期即删除，ID 不复用。要求变化后原复核失效。MCP 根据会话、要求内容和修改时间生成 `revision`，写入复核前核对。
 
 `response_review.results` 必需，`reviewed_at` 在有结果时必需。复核须恰好覆盖全部有效要求；`status` 为 `met`、`unmet`、`not_applicable`。`evidence` 必填；`reason` 仅在 `unmet` 时必填，其他状态省略。无复核时写 `response_review: {results: []}`。
 

@@ -64,7 +64,7 @@ def launch(state_directory: Path) -> subprocess.Popen:
         options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
-    with (state_directory / "service.log").open("ab", buffering=0) as log:
+    with (state_directory / "startup.log").open("wb", buffering=0) as log:
         process = subprocess.Popen(
             [sys.executable, "-B", "-m", "coordination.service_process", "--state-dir", str(state_directory)],
             stdin=subprocess.DEVNULL,

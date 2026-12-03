@@ -169,6 +169,78 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len([event for event in events if event["action"] == "claimed"]), 1)
 
     @with_clients
+    async def test_tool_catalog_marks_only_read_only_calls(self):
+        tools = (await self.clients[0].list_tools()).tools
+        self.assertEqual(
+            {tool.name for tool in tools if tool.annotations and tool.annotations.read_only_hint},
+            {
+                "events.list", "forest.locate_readonly", "forest.validate", "questions.list",
+                "requirements.list_readonly", "tasks.list", "workflow.bootstrap_readonly", "workflow.status",
+            },
+        )
+        self.assertLessEqual(
+            {"workflow.bootstrap", "workflow.checkpoint", "requirements.list", "forest.locate"},
+            {tool.name for tool in tools},
+        )
+
+    @with_clients
+    async def test_read_only_session_calls_never_create_or_register_requirements(self):
+        project_root = (self.base / "project").resolve()
+        project_root.mkdir()
+        session = {"session_id": "session-a", "project_root": str(project_root)}
+        bootstrap = {**session, "project": str(project_root)}
+        session_key = hashlib.sha256(b"session-a").hexdigest()
+        state = self.database.parent / "sessions"
+        path = state / session_key / "requirements.yml"
+
+        def registry():
+            with sqlite3.connect(self.database) as connection:
+                return connection.execute("SELECT * FROM requirement_sessions").fetchall()
+
+        self.assertIsNone(self.data(await self.call(0, "requirements.list_readonly", session))["document"])
+        missing = self.data(await self.call(0, "workflow.bootstrap_readonly", bootstrap))
+        self.assertIsNone(missing["requirements"])
+        self.assertIsNone(missing["revision"])
+        self.assertEqual(missing["task_reference_conflicts"], [])
+        self.assertFalse(state.exists())
+        self.assertEqual(registry(), [])
+
+        old = self.data(await self.call(0, "workflow.bootstrap", bootstrap))
+        self.assertTrue(path.is_file())
+        self.assertEqual(registry(), [(session_key, str(project_root))])
+        self.data(await self.call(0, "requirements.upsert", {**session, "text": "测试复核"}))
+        legacy_list = self.data(await self.call(0, "requirements.list", session))
+        self.assertNotEqual(old["revision"], legacy_list["revision"])
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("DELETE FROM requirement_sessions")
+        before = {file: file.read_bytes() for file in path.parent.iterdir()}
+
+        self.assertEqual(self.data(await self.call(0, "requirements.list_readonly", session)), legacy_list)
+        seen = self.data(await self.call(0, "workflow.bootstrap_readonly", bootstrap))
+        self.assertEqual(seen["requirements"], legacy_list["document"])
+        self.assertEqual(seen["revision"], legacy_list["revision"])
+        self.assertEqual(registry(), [])
+        self.assertEqual({file: file.read_bytes() for file in path.parent.iterdir()}, before)
+        other_root = self.base / "wrong-project"
+        other_root.mkdir()
+        self.assertTrue((await self.call(0, "requirements.list_readonly", {
+            **session, "project_root": str(other_root),
+        })).is_error)
+        self.assertTrue((await self.call(0, "workflow.bootstrap_readonly", {
+            **bootstrap, "project": "unverified-alias",
+        })).is_error)
+
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("INSERT INTO requirement_sessions VALUES (?, ?)", (session_key, str(other_root)))
+        self.assertTrue((await self.call(0, "requirements.list_readonly", session)).is_error)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("UPDATE requirement_sessions SET project = ?", (str(project_root),))
+        path.unlink()
+        self.assertTrue((await self.call(0, "requirements.list_readonly", session)).is_error)
+        self.assertTrue((await self.call(0, "workflow.bootstrap_readonly", bootstrap)).is_error)
+        self.assertFalse(path.exists())
+
+    @with_clients
     async def test_http_claim_by_id_only_claims_the_requested_task(self):
         tools = {tool.name: tool for tool in (await self.clients[0].list_tools()).tools}
         self.assertCountEqual(
@@ -368,6 +440,10 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             )
         )
         self.assertEqual(other_session["requirements"]["requirements"], [])
+        readonly_located = self.data(await self.call(0, "forest.locate_readonly", {
+            "project_root": str(project_root), "task": "恢复购买", "keywords": ["restore"],
+        }))["report"]
+        self.assertFalse((self.database.parent / "cache").exists())
         located = self.data(
             await self.call(
                 0,
@@ -380,6 +456,14 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             )
         )["report"]
         self.assertIn("src/main.py", [item["path"] for item in located["locations"]])
+        self.assertEqual(readonly_located["locations"], located["locations"])
+        cache = self.database.parent / "cache"
+        before = {file: file.stat().st_mtime_ns for file in cache.iterdir()}
+        self.data(await self.call(0, "forest.locate_readonly", {
+            "project_root": str(project_root), "task": "恢复购买", "keywords": ["restore"],
+        }))
+        self.assertEqual({file: file.stat().st_mtime_ns for file in cache.iterdir()}, before)
+
         validation = self.data(
             await self.call(0, "forest.validate", {"project_root": str(project_root)})
         )["report"]

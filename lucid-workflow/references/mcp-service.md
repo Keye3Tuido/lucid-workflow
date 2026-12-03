@@ -63,26 +63,34 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 | 工具组 | 入口与职责 |
 | --- | --- |
-| 会话与检查点 | `workflow.bootstrap` 恢复要求、任务、开放问题和待落实决定。`workflow.status` 查询状态。`workflow.bind_project` 合并已知项目别名。`workflow.checkpoint` 保存本轮要求复核结果，并按明确用户证据验收和清理待办 |
-| 要求 | `requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`、`requirements.inherit`，复用现有 YAML 校验、锁和审计 |
+| 会话与检查点 | `workflow.bootstrap_readonly` 读取要求、任务、开放问题和待落实决定。`workflow.bootstrap` 支持初始化会话要求。`workflow.status` 查询状态。`workflow.bind_project` 合并已知项目别名。`workflow.checkpoint` 保存本轮要求复核结果，并按明确用户证据验收和清理待办 |
+| 要求 | `requirements.list_readonly` 查询要求及其版本。`requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`、`requirements.inherit`，复用现有 YAML 校验、锁和审计 |
 | 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.release`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
 | 问题 | `questions.ask`、`questions.answer`、`questions.apply`、`questions.list`。同一会话内同类型和同文本的问题复用原记录 |
-| Forest | `forest.locate` 定向返回文件、模块和行号；`forest.validate` 执行现有结构检查 |
+| Forest | `forest.locate_readonly` 不使用持久化缓存。`forest.locate` 默认使用缓存。两个工具均定向返回文件、模块和行号。`forest.validate` 执行结构检查 |
 | 透明审计 | `events.list` 查询协调事件，不重复保存完整验收原话 |
 
 所有工具使用明确的输入、输出类型和结构化结果。任务创建必须有非空 `acceptance_criteria`，完成必须有验证证据，验收必须有用户证据和明确任务范围。
 
+### 只读工具与审批
+
+只读调用通过 MCP 的 `readOnlyHint` 声明。服务适用于支持该协议的客户端，具体是否提示审批由客户端策略决定。查询优先用 `workflow.bootstrap_readonly`、`requirements.list_readonly`、`forest.locate_readonly`，结构检查用 `forest.validate`。待办、问题、事件和状态查询也有只读声明。
+
+尚未初始化的会话，`workflow.bootstrap_readonly` 返回 `requirements: null`，`requirements.list_readonly` 返回 `document: null`，两者的 `revision` 均为 `null`。已有记录损坏、缺失或归属不一致时会报错。登记第一条要求时，`requirements.upsert` 会初始化会话。需要在空要求下保存复核时，先调用 `workflow.bootstrap` 初始化并取得 `revision`。交付继续用 `workflow.checkpoint` 保存复核。
+
+已发布的 `workflow.bootstrap`、`requirements.list` 和 `forest.locate` 保留原有初始化、登记和缓存行为。旧服务缺少只读入口时可继续使用这些工具。需要利用持久化缓存时，选用 `forest.locate`。
+
 ### 项目标识与现有任务
 
-项目的规范标识是解析后的绝对根目录。新会话调用 `workflow.bootstrap` 时，`project` 与 `project_root` 使用同一根目录。
+项目以解析后的绝对根目录为规范标识。任务可记录执行者，项目归属与 Agent 无关。调用 `workflow.bootstrap_readonly` 或 `workflow.bootstrap` 时，`project` 与 `project_root` 使用同一根目录。
 
 如果同一项目过去使用过短名，先核实短名所属项目，再调用 `workflow.bind_project(project_root, legacy_aliases)`。`workflow.bootstrap` 只读取规范根目录或已绑定的别名。绑定事务合并任务、依赖和问答，返回 `relocated_ids`，给旧短名下的记录分配新编号。规范队列原有的编号保留。按旧短名查列表会看到合并后的数据。使用规范根目录与新编号处理已迁移记录。旧版共享问答的回答入口仍支持旧短名和旧编号。旧事件保留原始项目标识。v1.4.2 以原始绝对路径登记的旧队列在绑定前仍按原路径访问，以免混淆重复编号。若旧队列仍有有效认领，则先完成或释放任务再绑定。短名已绑定到其他根目录时，服务拒绝再次绑定。上线迁移前备份状态，并在复制的库上核验编号、任务引用和记录数。
 
-`workflow.bootstrap` 和 `requirements.list` 的 `task_reference_conflicts` 会列出尚未确认归属的旧任务编号及迁移候选。冲突会暂停该会话的交付复核。核对归属后，用 `requirements.upsert` 更新该要求的 `task_ids`。用 `<规范根目录>::TASK-001` 明确选择规范队列的编号，用 `<旧别名>::TASK-001` 明确选择旧队列的编号，服务按迁移映射解析该引用。
+会话恢复和要求列表的 `task_reference_conflicts` 会列出尚未确认归属的旧任务编号及迁移候选。冲突会暂停该会话的交付复核。核对归属后，用 `requirements.upsert` 更新该要求的 `task_ids`。用 `<规范根目录>::TASK-001` 明确选择规范队列的编号，用 `<旧别名>::TASK-001` 明确选择旧队列的编号，服务按迁移映射解析该引用。
 
 ### 会话与逐条复核
 
-- 每轮开工前调用 `workflow.bootstrap(project, session_id, project_root)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
+- 每轮开工前调用 `workflow.bootstrap_readonly(project, session_id, project_root)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
 - `questions.ask` 保存当前会话的问题、类型、原因、必要背景和关联的会话要求 ID。`kind="decision"` 需要说明不确定性影响什么。`questions.answer` 和 `questions.apply` 校验会话 ID。升级前创建的项目共享问题仍接受旧式回答参数。客户端重新发现工具后，对会话问题传入其所属 `session_id`。先落实决定，再标记 `applied`。
 - 用户明确要求沿用旧记录时，调用 `requirements.inherit(session_id, project_root, source_session_id, source_item_id, user_evidence)`。同一项目的有效要求或已回答问答会在目标会话生成一项要求，附来源会话、原条目编号和用户依据。沿用要求时保留原范围、关联任务与失效条件。复核仍需在目标会话重新做。没有旧编号时，可在原会话查找。迁移过的编号按 `workflow.bind_project` 返回的 `relocated_ids` 查找。
 - 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并执行相同检查。验收须提供明确的任务范围和用户依据。

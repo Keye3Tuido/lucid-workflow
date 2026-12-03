@@ -27,7 +27,7 @@ python3 <共享Skill>/scripts/update_skill.py check
 
 ## 每轮维护要求
 
-1. 每条用户消息到达后、实质处理前，先恢复当前会话。MCP 以项目根目录为 `project` 调用 `workflow.bootstrap`，读取本会话有效要求、`revision`、开放问题和待落实决定。核实旧短名归属后，按 MCP 文档显式绑定并核对编号映射。先处理恢复结果中的 `task_reference_conflicts`，再按任务编号开展工作。CLI 读取会话目录中的 `requirements.yml` 和 `questions.yml`，核对会话 ID 和项目根目录，使用 `questions list --active` 查看待处理问题。没有可用的会话状态入口时说明缺口，状态不写进项目。
+1. 每条用户消息到达后、实质处理前，先恢复当前会话。MCP 以项目根目录为 `project` 调用 `workflow.bootstrap_readonly`，读取本会话有效要求、`revision`、开放问题和待落实决定。旧服务仅提供 `workflow.bootstrap` 时沿用该入口。只读恢复返回空 `revision` 时，本会话尚无要求记录；首次登记要求由 `requirements.upsert` 初始化。确需在没有要求条目时保存交付复核，先用 `workflow.bootstrap` 显式初始化。核实旧短名归属后，按 MCP 文档显式绑定并核对编号映射。先处理恢复结果中的 `task_reference_conflicts`，再按任务编号开展工作。CLI 读取会话目录中的 `requirements.yml` 和 `questions.yml`，核对会话 ID 和项目根目录，使用 `questions list --active` 查看待处理问题。没有可用的会话状态入口时说明缺口，状态不写进项目。
 2. 行动前记录本轮新增或修改的交付物、范围、禁止项和明确验收条件。MCP 使用 `requirements.upsert`／`requirements.remove`，CLI 使用同名状态命令。修改沿用原 ID，取消或到期即删除，临时要求注明失效条件。将用户给出的验收条件与执行它的任务关联，建议经用户采纳后才记为要求。
 3. 跟进已有回答。决策回答改变要求或验收条件时，先写回相应要求和任务，或记录实际执行结果，再标记 `applied`。相关任务按需读取本会话的背景回答。只有用户明确要求沿用其他会话的要求或决定时，才通过 `requirements.inherit` 引用条目并保存来源。CLI 模式也须记录来源说明。新会话重新验证。
 4. 交付答复或提交前，以当前要求列表逐条核对本轮实际证据。每项写 `met`、`unmet` 或 `not_applicable` 和具体证据。成功用实际测试结果、产出或查证事实支持；不适用说明为什么超出本轮范围；未满足记录原因并在交付时指出缺口。MCP 将本轮结果、`project_root` 和取证时的 `revision` 一起传给 `workflow.checkpoint`，CLI 运行 `requirements review`。有遗漏、检查失败或 `unmet` 时先修正重验，无法修正则明确报告。仅提问或报告进度时按当前状态回复，交付时重新取证。

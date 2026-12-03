@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, TypedDict
 
 from mcp.server.mcpserver import MCPServer
+from mcp_types import ToolAnnotations
 
 from check_doc_forest import check_forest
 from forest_context import find_context
@@ -32,6 +33,7 @@ from .core import LEASE_SECONDS, PAGE_SIZE, CoordinationError, Coordinator, page
 
 CACHE_LIMIT = 64 * 1024 * 1024
 CACHE_MAX_IDLE = 30 * 86400
+READ_ONLY = ToolAnnotations(read_only_hint=True)
 
 
 class TaskCreated(TypedDict):
@@ -84,6 +86,12 @@ class DocumentResult(TypedDict):
     task_reference_conflicts: list[dict[str, Any]]
 
 
+class ReadOnlyDocumentResult(TypedDict):
+    document: dict[str, Any] | None
+    revision: str | None
+    task_reference_conflicts: list[dict[str, Any]]
+
+
 class MutationResult(TypedDict):
     result: dict[str, Any]
 
@@ -92,16 +100,25 @@ class ReportResult(TypedDict):
     report: dict[str, Any]
 
 
-class BootstrapResult(TypedDict):
+class BootstrapView(TypedDict):
     project: str
     service_version: str
-    requirements: dict[str, Any]
     tasks: list[dict[str, Any]]
     open_questions: list[dict[str, Any]]
     unapplied_decisions: list[dict[str, Any]]
-    revision: str
     next_task_after: str | None
     next_question_after: str | None
+
+
+class BootstrapResult(BootstrapView):
+    requirements: dict[str, Any]
+    revision: str
+    task_reference_conflicts: list[dict[str, Any]]
+
+
+class ReadOnlyBootstrapResult(BootstrapView):
+    requirements: dict[str, Any] | None
+    revision: str | None
     task_reference_conflicts: list[dict[str, Any]]
 
 
@@ -237,6 +254,24 @@ def create_server(
         require_session(document, session_id, root)
         coordinator.register_requirement_session(path.parent.name, str(root))
         return path, root, document
+
+    def inspect_requirements(session_id: str, root: Path) -> ReadOnlyDocumentResult:
+        path = requirements_path(session_id)
+        try:
+            document = load_valid(path, "requirements")
+        except FileNotFoundError:
+            if coordinator.requirement_session_project(path.parent.name) is not None and not path.is_file():
+                raise StateError("已登记的会话要求文件缺失，请恢复文件")
+            if not path.is_file():
+                return {"document": None, "revision": None, "task_reference_conflicts": []}
+            # The same session may have initialized the file since the failed read.
+            document = load_valid(path, "requirements")
+        require_session(document, session_id, root)
+        owner = coordinator.requirement_session_project(path.parent.name)
+        if owner is not None and owner != str(root):
+            raise CoordinationError("要求会话已登记到其他项目")
+        view, conflicts = requirement_references(root, document)
+        return {"document": view, "revision": requirements_revision(document), "task_reference_conflicts": conflicts}
 
     def requirement_references(root: Path, document: dict[str, Any]) -> tuple[dict[str, Any], list[dict]]:
         reviewed_requirements = []
@@ -375,7 +410,7 @@ def create_server(
     def clean_accepted(project: str) -> RemovedResult:
         return {"removed": coordinator.clean_accepted(project)}
 
-    @server.tool(name="tasks.list", structured_output=True)
+    @server.tool(name="tasks.list", annotations=READ_ONLY, structured_output=True)
     def list_tasks(project: str, after: str = "", limit: int = PAGE_SIZE, active: bool = False) -> TasksResult:
         tasks = coordinator.tasks(project, limit=page_limit(limit) + 1, after=after, active=active)
         return {"tasks": tasks[:limit], "next_after": next_page(tasks, limit)}
@@ -410,19 +445,19 @@ def create_server(
         coordinator.apply_question(project, session_id, question_id)
         return {"ok": True}
 
-    @server.tool(name="questions.list", structured_output=True)
+    @server.tool(name="questions.list", annotations=READ_ONLY, structured_output=True)
     def list_questions(
         project: str, session_id: str, after: str = "", limit: int = PAGE_SIZE, pending: bool = False,
     ) -> QuestionsResult:
         questions = coordinator.questions(project, session_id, after=after, limit=page_limit(limit) + 1, pending=pending)
         return {"questions": questions[:limit], "next_after": next_page(questions, limit)}
 
-    @server.tool(name="events.list", structured_output=True)
+    @server.tool(name="events.list", annotations=READ_ONLY, structured_output=True)
     def list_events(project: str, after: int = 0, limit: int = PAGE_SIZE) -> EventsResult:
         events = coordinator.events(project, after=after, limit=page_limit(limit) + 1)
         return {"events": events[:limit], "next_after": next_page(events, limit, "sequence")}
 
-    @server.tool(name="workflow.status", structured_output=True)
+    @server.tool(name="workflow.status", annotations=READ_ONLY, structured_output=True)
     def status(project: str, session_id: str = "", task_after: str = "") -> StatusResult:
         tasks = list_tasks(project, after=task_after)
         return {
@@ -440,32 +475,55 @@ def create_server(
         with file_lock(project_binding_lock):
             return {"project": root, "relocated_ids": coordinator.bind_project(root, legacy_aliases)}
 
-    @server.tool(name="workflow.bootstrap", structured_output=True)
-    def bootstrap(
-        project: str, session_id: str, project_root: str, task_after: str = "", question_after: str = "",
-    ) -> BootstrapResult:
-        """Load current session requirements, open questions and answered decisions still to apply."""
-        canonical = str(project_path(project_root))
-        if coordinator.project_key(project) != canonical:
+    def bootstrap_root(project: str, project_root: str) -> Path:
+        root = project_path(project_root)
+        if coordinator.project_key(project) != str(root):
             raise ValueError("会话恢复不绑定项目别名。请使用规范根目录，或核实归属后调用 workflow.bind_project")
-        _, root, document = read_requirements(session_id, project_root)
-        view, conflicts = requirement_references(root, document)
-        questions = list_questions(canonical, session_id, after=question_after, pending=True)
-        tasks = list_tasks(canonical, after=task_after, active=True)
+        return root
+
+    def bootstrap_view(project: str, session_id: str, task_after: str, question_after: str) -> BootstrapView:
+        questions = list_questions(project, session_id, after=question_after, pending=True)
+        tasks = list_tasks(project, after=task_after, active=True)
         return {
-            "project": canonical,
+            "project": project,
             "service_version": server.version,
-            "requirements": view,
-            "revision": requirements_revision(document),
             "tasks": tasks["tasks"],
             "next_task_after": tasks["next_after"],
             "next_question_after": questions["next_after"],
-            "task_reference_conflicts": conflicts,
             "open_questions": [question for question in questions["questions"] if question["status"] == "open"],
             "unapplied_decisions": [
                 question for question in questions["questions"]
                 if question["kind"] == "decision" and question["status"] == "answered"
             ],
+        }
+
+    @server.tool(name="workflow.bootstrap", structured_output=True)
+    def bootstrap(
+        project: str, session_id: str, project_root: str, task_after: str = "", question_after: str = "",
+    ) -> BootstrapResult:
+        """Load current session state and initialize its requirements file if needed."""
+        root = bootstrap_root(project, project_root)
+        _, _, document = read_requirements(session_id, str(root))
+        view, conflicts = requirement_references(root, document)
+        return {
+            **bootstrap_view(str(root), session_id, task_after, question_after),
+            "requirements": view,
+            "revision": requirements_revision(document),
+            "task_reference_conflicts": conflicts,
+        }
+
+    @server.tool(name="workflow.bootstrap_readonly", annotations=READ_ONLY, structured_output=True)
+    def bootstrap_readonly(
+        project: str, session_id: str, project_root: str, task_after: str = "", question_after: str = "",
+    ) -> ReadOnlyBootstrapResult:
+        """Read current session state without initializing it. Use this for routine session recovery."""
+        root = bootstrap_root(project, project_root)
+        requirements = inspect_requirements(session_id, root)
+        return {
+            **bootstrap_view(str(root), session_id, task_after, question_after),
+            "requirements": requirements["document"],
+            "revision": requirements["revision"],
+            "task_reference_conflicts": requirements["task_reference_conflicts"],
         }
 
     @server.tool(name="workflow.checkpoint", structured_output=True)
@@ -504,9 +562,15 @@ def create_server(
 
     @server.tool(name="requirements.list", structured_output=True)
     def list_requirements(session_id: str, project_root: str) -> DocumentResult:
+        """Load requirements, initializing or registering the session if needed."""
         _, root, document = read_requirements(session_id, project_root)
         view, conflicts = requirement_references(root, document)
         return {"document": view, "revision": requirements_revision(document), "task_reference_conflicts": conflicts}
+
+    @server.tool(name="requirements.list_readonly", annotations=READ_ONLY, structured_output=True)
+    def list_requirements_readonly(session_id: str, project_root: str) -> ReadOnlyDocumentResult:
+        """Read existing requirements and their revision without creating or registering state."""
+        return inspect_requirements(session_id, project_path(project_root))
 
     @server.tool(name="requirements.inherit", structured_output=True)
     def inherit(
@@ -612,6 +676,7 @@ def create_server(
         max_results: int = 10,
         no_cache: bool = False,
     ) -> ReportResult:
+        """Locate relevant project files with a persistent cache by default."""
         root = project_path(project_root)
         cache_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
         cache_path = state_directory / "cache" / f"{cache_key}.sqlite"
@@ -628,7 +693,18 @@ def create_server(
                 prune_cache(cache_path.parent, time.time())
         return {"report": report}
 
-    @server.tool(name="forest.validate", structured_output=True)
+    @server.tool(name="forest.locate_readonly", annotations=READ_ONLY, structured_output=True)
+    def locate_readonly(
+        project_root: str,
+        task: str,
+        keywords: list[str] | None = None,
+        paths: list[str] | None = None,
+        max_results: int = 10,
+    ) -> ReportResult:
+        """Locate relevant project files without using or updating the persistent cache."""
+        return locate(project_root, task, keywords, paths, max_results, no_cache=True)
+
+    @server.tool(name="forest.validate", annotations=READ_ONLY, structured_output=True)
     def validate(project_root: str, paths: list[str] | None = None) -> ReportResult:
         return {"report": check_forest(project_path(project_root), paths or [])}
 

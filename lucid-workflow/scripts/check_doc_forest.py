@@ -18,6 +18,10 @@ class ConfigError(ValueError):
     pass
 
 
+class MissingForestConfig(ConfigError):
+    pass
+
+
 GENERATED_STATE_FILES = {
     ".agent-workflow-audit.jsonl",
     "requirements-audit.jsonl",
@@ -88,7 +92,7 @@ class ForestChecker:
         self.requested_paths = requested_paths or []
         config_path = self.root / ".doc-forest.yml"
         if not config_path.is_file():
-            raise ConfigError(f"缺少配置文件: {config_path}")
+            raise MissingForestConfig(f"缺少配置文件: {config_path}")
         try:
             self.config = validate_config(load_yaml(config_path))
         except YamlError as exc:

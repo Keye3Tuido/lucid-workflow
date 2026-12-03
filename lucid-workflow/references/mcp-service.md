@@ -76,7 +76,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 只读调用通过 MCP 的 `readOnlyHint` 声明。服务适用于支持该协议的客户端，具体是否提示审批由客户端策略决定。查询优先用 `workflow.bootstrap_readonly`、`requirements.list_readonly`、`forest.locate_readonly`，结构检查用 `forest.validate`。待办、问题、事件和状态查询也有只读声明。
 
-尚未初始化的会话，`workflow.bootstrap_readonly` 返回 `requirements: null`，`requirements.list_readonly` 返回 `document: null`，两者的 `revision` 均为 `null`。已有记录损坏、缺失或归属不一致时会报错。登记第一条要求时，`requirements.upsert` 会初始化会话。需要在空要求下保存复核时，先调用 `workflow.bootstrap` 初始化并取得 `revision`。交付继续用 `workflow.checkpoint` 保存复核。
+尚未初始化的会话，`workflow.bootstrap_readonly` 返回 `requirements: null`，`requirements.list_readonly` 返回 `document: null`，两者的 `revision` 均为 `null`。已有记录损坏、缺失或归属不一致时会报错。登记第一条要求时，`requirements.upsert` 会初始化会话。只需保存新会话的空复核时，可向 `workflow.checkpoint` 提交 `project_root` 和 `requirement_results: []`，服务会初始化会话。验收任务或复核已有会话时，须传当前 `revision`。
 
 已发布的 `workflow.bootstrap`、`requirements.list` 和 `forest.locate` 保留原有初始化、登记和缓存行为。旧服务缺少只读入口时可继续使用这些工具。需要利用持久化缓存时，选用 `forest.locate`。
 
@@ -91,6 +91,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 ### 会话与逐条复核
 
 - 每轮开工前调用 `workflow.bootstrap_readonly(project, session_id, project_root)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
+- `requirements.upsert` 收到非空 `task_ids` 且未指定 `scope` 时，会使用 `task` 范围。任务要求未填写失效条件时，默认为所有关联任务均已验收或取消后。更新时会保留已有条件，除非调用方提供替换值。
 - `questions.ask` 保存当前会话的问题、类型、原因、必要背景和关联的会话要求 ID。`kind="decision"` 需要说明不确定性影响什么。`questions.answer` 和 `questions.apply` 校验会话 ID。升级前创建的项目共享问题仍接受旧式回答参数。客户端重新发现工具后，对会话问题传入其所属 `session_id`。先落实决定，再标记 `applied`。
 - 用户明确要求沿用旧记录时，调用 `requirements.inherit(session_id, project_root, source_session_id, source_item_id, user_evidence)`。同一项目的有效要求或已回答问答会在目标会话生成一项要求，附来源会话、原条目编号和用户依据。沿用要求时保留原范围、关联任务与失效条件。复核仍需在目标会话重新做。没有旧编号时，可在原会话查找。迁移过的编号按 `workflow.bind_project` 返回的 `relocated_ids` 查找。
 - 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并执行相同检查。验收须提供明确的任务范围和用户依据。
@@ -100,7 +101,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 ### 任务认领与暂停
 
 - 已知任务 ID 时用 `tasks.claim`。从队列取候选时用 `tasks.claim_next`。同一项目中，每个执行者在每个会话最多持有一项有效认领。无法认领时返回空 `task_id` 和 `reason`。常见原因是 `executor_busy`、`not_found`、`already_claimed`、`blocked`、`dependency_pending`、`write_scope_busy`、`no_eligible_tasks`。
-- 默认认领有效期为 120 秒。长操作调用 `tasks.heartbeat` 续期。续期和完成均要求认领所用的 `agent` 和 `session_id`。过期后重新认领再提交。相同非空 `write_scope` 互斥。
+- 默认认领有效期为 120 秒。长操作期间要在过期前调用 `tasks.heartbeat` 续期。续期和完成均要求认领所用的 `agent` 和 `session_id`。收到 `lease_lost` 时先调用 `tasks.claim`，认领成功后再提交。相同非空 `write_scope` 互斥。
 - 等待用户或外部结果前调用 `tasks.release(project, agent, task_id, session_id, reason)`。任务返回带阻塞原因的 `todo` 并释放认领。条件满足后，用 `tasks.set_blocked` 清除原因，再按 ID 认领。依赖完成前任务继续等待。
 
 ### 分页与保留

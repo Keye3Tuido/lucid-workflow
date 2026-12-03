@@ -31,6 +31,10 @@ class StateError(ValueError):
     pass
 
 
+class RevisionMismatch(StateError):
+    pass
+
+
 REQUIREMENT_ID = re.compile(r"^REQ-[0-9]{3,}$")
 TASK_ID = re.compile(r"^TASK-[0-9]{3,}$")
 REVIEW_STATUSES = {"met", "unmet", "not_applicable"}
@@ -572,6 +576,10 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
                 requirement.pop("expires_when", None)
             elif arguments.expires_when is not None:
                 requirement["expires_when"] = arguments.expires_when
+            elif requirement["scope"] == "task" and "expires_when" not in requirement:
+                default_expiration = getattr(arguments, "default_task_expiration", None)
+                if default_expiration:
+                    requirement["expires_when"] = default_expiration
             if requirement == previous:
                 return {"id": requirement_id}
         mark_requirements_changed(data)
@@ -608,7 +616,7 @@ def review_requirements(arguments: argparse.Namespace) -> dict[str, Any]:
         require_session(data, arguments.session_id, arguments.project_root)
         revision = getattr(arguments, "revision", None)
         if revision is not None and revision != requirements_revision(data):
-            raise StateError("会话要求已变更或会话不匹配，请重新加载并复核")
+            raise RevisionMismatch("会话要求已变更或会话不匹配，请重新加载并复核")
         data["response_review"] = {
             "reviewed_at": utc_now(),
             "results": sorted(results, key=lambda item: item.get("requirement_id", "") if isinstance(item, dict) else ""),

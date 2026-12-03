@@ -7,16 +7,18 @@ import json
 import re
 import time
 from argparse import Namespace
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable, TypedDict
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from check_doc_forest import check_forest
+from check_doc_forest import ConfigError, MissingForestConfig, check_forest
 from forest_context import find_context
 from state_files import (
+    RevisionMismatch,
     inheritance_quote,
     initialize_requirements,
     load_valid,
@@ -29,11 +31,52 @@ from state_files import (
 )
 from yaml_common import YamlError, file_lock, load_yaml, parse_yaml
 
-from .core import LEASE_SECONDS, PAGE_SIZE, CoordinationError, Coordinator, page_limit
+from .core import LEASE_SECONDS, PAGE_SIZE, CoordinationError, Coordinator, LeaseLost, page_limit
 
 CACHE_LIMIT = 64 * 1024 * 1024
 CACHE_MAX_IDLE = 30 * 86400
 READ_ONLY = ToolAnnotations(read_only_hint=True)
+DEFAULT_TASK_EXPIRATION = "所有关联任务均已验收或取消后"
+REVISION_REQUIRED = (
+    "revision_required: 请用 workflow.bootstrap_readonly 取得当前 revision 并核对证据。"
+    "新会话可用 workflow.bootstrap 初始化。"
+)
+
+
+@contextmanager
+def lease_errors():
+    try:
+        yield
+    except LeaseLost as exc:
+        raise ToolError(
+            "lease_lost: 当前执行者或会话没有有效租约。请用原 agent 和 session_id 调用 tasks.claim，"
+            "认领成功后重试。任务被其他会话认领时，请先核对任务状态。"
+        ) from exc
+
+
+@contextmanager
+def forest_config_errors():
+    try:
+        yield
+    except MissingForestConfig as exc:
+        raise ToolError(
+            "forest_not_configured: 项目没有 .doc-forest.yml。未接入文档森林的项目可跳过森林检查，"
+            "定位代码时可直接搜索源码。使用文档森林前请先确认项目根目录和配置。"
+        ) from exc
+    except ConfigError as exc:
+        raise ToolError(
+            "forest_config_invalid: 无法加载森林配置或检查范围。请核对 .doc-forest.yml 和传入的路径或结果上限。"
+        ) from exc
+
+
+def load_workflow_requirements(path: Path) -> dict[str, Any]:
+    try:
+        return load_valid(path, "requirements")
+    except YamlError as exc:
+        raise ToolError(
+            "requirements_yaml_invalid: 当前会话的 requirements.yml 无法解析。"
+            "请用可信副本或可验证的内容修复文件，再恢复会话。"
+        ) from exc
 
 
 class TaskCreated(TypedDict):
@@ -250,7 +293,7 @@ def create_server(
                 # Another request may have initialized it while we waited for the file lock.
                 if not path.is_file():
                     raise
-        document = load_valid(path, "requirements")
+        document = load_workflow_requirements(path)
         require_session(document, session_id, root)
         coordinator.register_requirement_session(path.parent.name, str(root))
         return path, root, document
@@ -258,14 +301,14 @@ def create_server(
     def inspect_requirements(session_id: str, root: Path) -> ReadOnlyDocumentResult:
         path = requirements_path(session_id)
         try:
-            document = load_valid(path, "requirements")
+            document = load_workflow_requirements(path)
         except FileNotFoundError:
             if coordinator.requirement_session_project(path.parent.name) is not None and not path.is_file():
                 raise StateError("已登记的会话要求文件缺失，请恢复文件")
             if not path.is_file():
                 return {"document": None, "revision": None, "task_reference_conflicts": []}
             # The same session may have initialized the file since the failed read.
-            document = load_valid(path, "requirements")
+            document = load_workflow_requirements(path)
         require_session(document, session_id, root)
         owner = coordinator.requirement_session_project(path.parent.name)
         if owner is not None and owner != str(root):
@@ -327,13 +370,21 @@ def create_server(
             raise ValueError("所选任务的关联要求尚未在所属会话通过复核或存在未确认引用：" + ", ".join(sorted(blocked)))
 
     def delivery_review(
-        project: str, session_id: str, project_root: str, revision: str,
+        project: str, session_id: str, project_root: str, revision: str | None,
         results: list[dict[str, Any]], task_ids: list[str] | None, evidence: str, *, cleanup: bool,
     ) -> tuple[bool, list[str]]:
         with file_lock(project_binding_lock):
             root = project_path(project_root)
             if coordinator.project_key(project) != str(root):
                 raise ValueError("请先恢复会话并使用返回的项目根目录")
+            if revision is None:
+                current = inspect_requirements(session_id, root)
+                if current["revision"] is not None:
+                    raise ToolError(REVISION_REQUIRED)
+                _, _, initial = read_requirements(session_id, project_root)
+                if initial["requirements"]:
+                    raise ToolError(REVISION_REQUIRED)
+                revision = requirements_revision(initial)
             review = review_current_requirements(session_id, project_root, results, revision)
             passed = all(result["status"] != "unmet" for result in results)
             if not passed or not task_ids or not evidence.strip():
@@ -342,7 +393,7 @@ def create_server(
             with file_lock(path):
                 current = load_valid(path, "requirements")
                 if requirements_revision(current) != review["revision"]:
-                    raise ValueError("复核后要求已变更，请重新复核再验收")
+                    raise ToolError("revision_mismatch: 复核后要求已变更。请用 requirements.list_readonly 重新读取并复核。")
                 if any(result["status"] == "unmet" for result in current["response_review"]["results"]):
                     return False, []
                 check_task_requirements(root, task_ids)
@@ -371,20 +422,23 @@ def create_server(
 
     @server.tool(name="tasks.heartbeat", structured_output=True)
     def heartbeat(project: str, agent: str, task_id: str, session_id: str) -> OperationResult:
-        coordinator.heartbeat(project, agent, task_id, session_id)
+        with lease_errors():
+            coordinator.heartbeat(project, agent, task_id, session_id)
         return {"ok": True}
 
     @server.tool(name="tasks.complete", structured_output=True)
     def complete(
         project: str, agent: str, task_id: str, verification: str, session_id: str,
     ) -> OperationResult:
-        coordinator.complete(project, agent, task_id, verification, session_id)
+        with lease_errors():
+            coordinator.complete(project, agent, task_id, verification, session_id)
         return {"ok": True}
 
     @server.tool(name="tasks.release", structured_output=True)
     def release(project: str, agent: str, task_id: str, session_id: str, reason: str) -> OperationResult:
         """Return a leased task to blocked todo while waiting for a user or outside dependency."""
-        coordinator.release(project, agent, task_id, session_id, reason)
+        with lease_errors():
+            coordinator.release(project, agent, task_id, session_id, reason)
         return {"ok": True}
 
     @server.tool(name="tasks.set_blocked", structured_output=True)
@@ -540,10 +594,13 @@ def create_server(
         requirements_passed = None
         cleaned = []
         if project_root is not None or requirement_results is not None or revision is not None or (task_ids and user_evidence.strip()):
-            if project_root is None or requirement_results is None or not revision:
-                raise ValueError("交付检查需要 project_root、当前 revision 和本轮 requirement_results")
+            if project_root is None or requirement_results is None:
+                raise ToolError("review_arguments_required: 交付检查需要 project_root 和本轮 requirement_results。")
+            if not revision and (requirement_results or task_ids or user_evidence.strip()):
+                raise ToolError(REVISION_REQUIRED)
             requirements_passed, cleaned = delivery_review(
-                project, session_id, project_root, revision, requirement_results, task_ids, user_evidence, cleanup=True,
+                project, session_id, project_root, revision or None, requirement_results, task_ids, user_evidence,
+                cleanup=True,
             )
         questions = list_questions(project, session_id, pending=True)
         tasks = list_tasks(project)
@@ -611,6 +668,15 @@ def create_server(
         source_quote: str | None = None,
         expires_when: str | None = None,
     ) -> MutationResult:
+        """Save a requirement. Nonempty task_ids implies task scope if omitted. Task scope has a default expiration."""
+        if task_ids and scope is None:
+            scope = "task"
+        if task_ids and scope != "task":
+            raise ToolError("requirement_scope_invalid: task_ids 只适用于 scope=task。")
+        if scope == "task" and (task_ids == [] or (requirement_id is None and task_ids is None)):
+            raise ToolError("requirement_task_ids_required: task 范围至少需要一个关联任务，请提供 task_ids。")
+        if requirement_id is None and scope == "task" and expires_when is None:
+            expires_when = DEFAULT_TASK_EXPIRATION
         path, root, _ = read_requirements(session_id, project_root)
         with file_lock(project_binding_lock):
             result = upsert_requirement(Namespace(
@@ -625,6 +691,7 @@ def create_server(
                 task_id=task_ids,
                 source_quote=source_quote,
                 expires_when=expires_when,
+                default_task_expiration=DEFAULT_TASK_EXPIRATION,
             ))
         return {"result": result}
 
@@ -647,20 +714,31 @@ def create_server(
         results: list[dict[str, Any]],
         revision: str,
     ) -> dict[str, Any]:
+        if not revision.strip():
+            raise ToolError(
+                "revision_required: 请用 requirements.list_readonly 获取当前 revision。"
+                "新会话可用 workflow.bootstrap 初始化。"
+            )
         path, root, document = read_requirements(session_id, project_root)
         _, conflicts = requirement_references(root, document)
         if conflicts:
             raise ValueError("任务引用待确认。请在 requirements.list 查看 task_reference_conflicts")
-        return review_requirements(
-            Namespace(
-                file=path,
-                session_id=session_id,
-                project_root=root,
-                command="review",
-                revision=revision,
-                results=json.dumps(results, ensure_ascii=False),
+        try:
+            return review_requirements(
+                Namespace(
+                    file=path,
+                    session_id=session_id,
+                    project_root=root,
+                    command="review",
+                    revision=revision,
+                    results=json.dumps(results, ensure_ascii=False),
+                )
             )
-        )
+        except RevisionMismatch as exc:
+            raise ToolError(
+                "revision_mismatch: 会话要求已变更或 revision 不匹配。"
+                "请用 requirements.list_readonly 重新读取当前要求及 revision，核对证据后提交。"
+            ) from exc
 
     @server.tool(name="requirements.review", structured_output=True)
     def review(session_id: str, project_root: str, results: list[dict[str, Any]], revision: str) -> MutationResult:
@@ -682,7 +760,7 @@ def create_server(
         cache_path = state_directory / "cache" / f"{cache_key}.sqlite"
         # A cache can only be evicted after another reader closes its SQLite connection.
         lock = nullcontext() if no_cache else file_lock(cache_path.parent / "retention")
-        with lock:
+        with lock, forest_config_errors():
             report = find_context(
                 root, task, keywords=keywords or [], anchors=paths or [], max_results=max_results,
                 use_cache=not no_cache, cache_path=cache_path,
@@ -706,6 +784,7 @@ def create_server(
 
     @server.tool(name="forest.validate", annotations=READ_ONLY, structured_output=True)
     def validate(project_root: str, paths: list[str] | None = None) -> ReportResult:
-        return {"report": check_forest(project_path(project_root), paths or [])}
+        with forest_config_errors():
+            return {"report": check_forest(project_path(project_root), paths or [])}
 
     return server

@@ -114,6 +114,12 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result.structured_content)
         return result.structured_content
 
+    def assert_tool_error(self, result, code, action):
+        self.assertTrue(result.is_error, result)
+        message = "\n".join(block.text for block in result.content)
+        self.assertIn(code, message)
+        self.assertIn(action, message)
+
     async def add_task(self, title, dependencies=None, write_scope=""):
         result = await self.call(
             0,
@@ -348,6 +354,8 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         task_id = await self.add_task("租约恢复")
         self.assertEqual(await self.claim(0), task_id)
         self.clock.value += 31
+        lease = {"project": self.project, "agent": "A", "session_id": "session-a", "task_id": task_id}
+        self.assert_tool_error(await self.call(0, "tasks.heartbeat", lease), "lease_lost", "tasks.claim")
         self.assertEqual(await self.claim(1), task_id)
         stale = await self.call(
             0,
@@ -360,11 +368,67 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 "verification": "旧执行者写入",
             },
         )
-        self.assertTrue(stale.is_error)
+        self.assert_tool_error(stale, "lease_lost", "tasks.claim")
         self.assertTrue(await self.complete(1, task_id))
         tasks = self.data(await self.call(2, "tasks.list", {"project": self.project}))["tasks"]
         self.assertEqual(tasks[0]["status"], "done")
         self.assertEqual(tasks[0]["executor"], "B")
+
+    @with_clients
+    async def test_missing_forest_configuration_explains_how_to_proceed(self):
+        project = self.base / "no-forest"
+        project.mkdir()
+        args = {"project_root": str(project)}
+        for tool in ("forest.validate", "forest.locate", "forest.locate_readonly"):
+            request = args if tool == "forest.validate" else {**args, "task": "定位代码"}
+            self.assert_tool_error(await self.call(0, tool, request), "forest_not_configured", ".doc-forest.yml")
+        self.assertEqual(list(project.iterdir()), [])
+
+    @with_clients
+    async def test_task_requirement_defaults_and_preserves_explicit_expiration(self):
+        root = self.base / "task-requirements"
+        root.mkdir()
+        self.project = str(root)
+        task = await self.add_task("验证任务范围")
+        session = {"project_root": str(root), "session_id": "session-a"}
+        request = {**session, "text": "运行回归", "task_ids": [task]}
+        requirement_id = self.data(await self.call(0, "requirements.upsert", request))["result"]["id"]
+        self.data(await self.call(0, "requirements.upsert", {
+            **request, "requirement_id": requirement_id, "expires_when": "发布验收后",
+        }))
+        self.data(await self.call(0, "requirements.upsert", {**request, "requirement_id": requirement_id}))
+        rows = self.data(await self.call(0, "requirements.list_readonly", session))["document"]["requirements"]
+        self.assertEqual((rows[0]["scope"], rows[0]["task_ids"], rows[0]["expires_when"]),
+                         ("task", [task], "发布验收后"))
+        inferred = self.data(await self.call(0, "requirements.upsert", {**request, "scope": "task"}))["result"]["id"]
+        rows = self.data(await self.call(0, "requirements.list_readonly", session))["document"]["requirements"]
+        self.assertEqual(rows[1]["id"], inferred)
+        self.assertIn("验收", rows[1]["expires_when"])
+
+    @with_clients
+    async def test_empty_checkpoint_and_actionable_revision_errors(self):
+        root = self.base / "fresh-review"
+        root.mkdir()
+        session = {"session_id": "session-a", "project_root": str(root)}
+        flow = {**session, "project": str(root)}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **flow, "revision": None, "requirement_results": [], "task_ids": ["TASK-001"], "user_evidence": "允许验收",
+        }), "revision_required", "workflow.bootstrap")
+        self.assertIsNone(self.data(await self.call(0, "workflow.bootstrap_readonly", flow))["revision"])
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **flow, "revision": None, "requirement_results": [],
+        }))["requirements_passed"])
+        old = self.data(await self.call(0, "workflow.bootstrap_readonly", flow))["revision"]
+        self.data(await self.call(0, "requirements.upsert", {**session, "text": "运行回归"}))
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **flow, "revision": None, "requirement_results": [],
+        }), "revision_required", "workflow.bootstrap_readonly")
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **flow, "revision": old, "requirement_results": [],
+        }), "revision_mismatch", "requirements.list_readonly")
+        self.assert_tool_error(await self.call(0, "requirements.review", {
+            **session, "revision": old, "results": [],
+        }), "revision_mismatch", "requirements.list_readonly")
 
     @with_clients
     async def test_workflow_requirements_and_forest_use_external_state(self):

@@ -58,7 +58,7 @@ python3 <共享Skill>/scripts/update_skill.py check
 
 ## 每轮维护要求
 
-1. 每条用户消息到达后、实质处理前，先恢复当前会话。MCP 以项目根目录为 `project` 调用 `workflow.bootstrap_readonly`，读取本会话有效要求、`revision`、开放问题和待落实决定。旧服务仅提供 `workflow.bootstrap` 时沿用该入口。只读恢复返回空 `revision` 时，本会话尚无要求记录；首次登记要求由 `requirements.upsert` 初始化。确需在没有要求条目时保存交付复核，先用 `workflow.bootstrap` 显式初始化。核实旧短名归属后，按 MCP 文档显式绑定并核对编号映射。先处理恢复结果中的 `task_reference_conflicts`，再按任务编号开展工作。CLI 读取会话目录中的 `requirements.yml` 和 `questions.yml`，核对会话 ID 和项目根目录，使用 `questions list --active` 查看待处理问题。没有可用的会话状态入口时说明缺口，状态不写进项目。
+1. 每条用户消息到达后、实质处理前，先恢复当前会话。MCP 以项目根目录为 `project` 调用 `workflow.bootstrap_readonly`，读取本会话有效要求、`revision`、开放问题和待落实决定。旧服务仅提供 `workflow.bootstrap` 时沿用该入口。只读恢复返回空 `revision` 时，本会话尚无要求记录；首次登记要求由 `requirements.upsert` 初始化。新会话只需保存空复核时，可向 `workflow.checkpoint` 提交 `project_root` 和空的 `requirement_results`。复核已有会话或验收任务时，提交本轮取证时的 `revision`。核实旧短名归属后，按 MCP 文档显式绑定并核对编号映射。先处理恢复结果中的 `task_reference_conflicts`，再按任务编号开展工作。CLI 读取会话目录中的 `requirements.yml` 和 `questions.yml`，核对会话 ID 和项目根目录，使用 `questions list --active` 查看待处理问题。没有可用的会话状态入口时说明缺口，状态不写进项目。
 2. 行动前记录本轮新增或修改的交付物、范围、禁止项和明确验收条件。MCP 使用 `requirements.upsert`／`requirements.remove`，CLI 使用同名状态命令。修改沿用原 ID，取消或到期即删除，临时要求注明失效条件。将用户给出的验收条件与执行它的任务关联，建议经用户采纳后才记为要求。
 3. 跟进已有回答。决策回答改变要求或验收条件时，先写回相应要求和任务，或记录实际执行结果，再标记 `applied`。相关任务按需读取本会话的背景回答。只有用户明确要求沿用其他会话的要求或决定时，才通过 `requirements.inherit` 引用条目并保存来源。CLI 模式也须记录来源说明。新会话重新验证。
 4. 交付答复或提交前，以当前要求列表逐条核对本轮实际证据。每项写 `met`、`unmet` 或 `not_applicable` 和具体证据。成功用实际测试结果、产出或查证事实支持；不适用说明为什么超出本轮范围；未满足记录原因并在交付时指出缺口。MCP 将本轮结果、`project_root` 和取证时的 `revision` 一起传给 `workflow.checkpoint`，CLI 运行 `requirements review`。有遗漏、检查失败或 `unmet` 时先修正重验，无法修正则明确报告。仅提问或报告进度时按当前状态回复，交付时重新取证。
@@ -83,7 +83,7 @@ python3 <共享Skill>/scripts/session_questions.py list --file <会话目录/que
 1. 读取 `.todos.yml`，登记实际任务；无新任务不制造记录。
 2. 状态只能 `todo → working → done → accepted`。开工前进入 `working`，验证后进入 `done`；用户肯定对应成果后即可进入 `accepted`，并记录对应原话或事实作为验收依据。用户未肯定或未回应时保留 `done`，不得自动验收，`clean-accepted` 不清理它。
 3. 开工前所有直接依赖必须为 `done` 或 `accepted`；拒绝循环依赖。仍被依赖的任务不得普通删除，`clean-accepted` 可清理已验收任务及其已满足依赖。
-4. 分别记录执行者与开始时间、完成时间与验证证据、验收时间与用户依据。MCP 等待用户或外部结果时，用 `tasks.release` 记录原因并释放认领。条件满足后清除阻塞，再按 ID 认领。
+4. 分别记录执行者与开始时间、完成时间与验证证据、验收时间与用户依据。MCP 认领默认在 120 秒后过期，长操作期间用 `tasks.heartbeat` 续期。收到 `lease_lost` 时先重新认领，成功后再提交。等待用户或外部结果时，用 `tasks.release` 记录原因并释放认领。条件满足后清除阻塞，再按 ID 认领。
 5. 用户取消的任务直接删除。用户准许提交时，每次 `git commit` 前先把本次提交覆盖的 `done` 逐项转为 `accepted`，以用户准许提交的原话或事实作为验收依据，不得验收无关旧任务；再删除全部 `accepted`，校验 YAML 和森林。该操作不清空审计，审计保留或删除按 `<共享Skill>/references/paths.md` 的生命周期规则执行。
 6. 旧 `done` 是待确认队列，不是历史档案。会话恢复时静默核对，提交前集中复核：有用户肯定或准许提交证据的补转 `accepted` 后清理；仍待确认或证据不足的保留；明确取消的删除，仍被依赖时先处理依赖关系。不得仅凭 Git 已提交、任务年龄或数量推断验收或删除。需要用户处理多项时，一次列出 ID、标题和完成时间，支持批量回答，不逐轮逐条追问；数量和时间只用于提醒。
 
@@ -98,7 +98,7 @@ python3 scripts/check_doc_forest.py --root <项目根目录>
 python3 scripts/check_doc_forest.py --root <项目根目录> --path <相对路径> --format json
 ```
 
-`write_check.excluded_paths` 中的维护写入不重复触发检查；`requirements.yml` 位于项目外，不加入该列表。脚本只读并报告结构问题，AI 负责语义维护，结构通过不等于描述准确。
+`write_check.excluded_paths` 中的维护写入不重复触发检查；`requirements.yml` 位于项目外，不加入该列表。确认项目尚未接入文档森林时，跳过森林检查，按需直接搜索源码。脚本只读并报告结构问题，AI 负责语义维护，结构通过不等于描述准确。
 
 ## 校验异常的处理
 

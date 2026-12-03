@@ -162,6 +162,8 @@ python3 scripts/state_files.py requirements validate --file <文件>
 
 ### 任务文件
 
+可用 `AGENT_WORKFLOW_SESSION_ID` 标识审计中的会话，未显式指定执行者时也用作审计执行者。
+
 ```bash
 python3 scripts/state_files.py todos init --file <文件>
 python3 scripts/state_files.py todos add --file <文件> --title <任务> --acceptance-criteria <条件> [--acceptance-criteria <条件>] [--dependency <TASK-ID>]

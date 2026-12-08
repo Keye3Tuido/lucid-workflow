@@ -108,6 +108,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 `tasks.list`、`questions.list`、`events.list` 默认每页 50 条，可请求 1 至 100 条。有下一页时将 `next_after` 作为下一次的 `after`。会话恢复只返回活跃待办和当前会话待处理问题，使用 `next_task_after`、`next_question_after` 翻页。已完成待验收任务通过 `tasks.list` 读取。
 
+- 每次 Git 提交前用 `tasks.list(active=false)` 读完所有页，按指导模板的「维护任务」展示完整清单。用 `questions.ask` 保留拟转移和待回复项。用户确认后，用 `tasks.accept` 复核并验收已明确的任务。展示清理项后用 `tasks.clean_accepted` 清理并核对返回的编号。收到未验收任务的取消指令时，说明现有服务缺少取消入口并保留记录。
 - 每个项目保留最近 1,000 条认领、续期和过期事件。任务与问答状态变更记录继续保留。要求审计仍按会话滚动保留。
 - Forest 缓存在查询后清理，淘汰 30 天未使用的文件，并按最近使用顺序将总量控制在 64 MiB。服务自身的 Uvicorn 和 MCP 运行期错误写入 `service.log`，以 1 MiB 轮转，保留 3 份旧日志。后台启动器把启动输出写入 `startup.log`。由系统服务接管的 stdout 和 stderr 由宿主配置保留规则。
 - 保存会话要求、确认决定和待验收任务以支持显式引用与人工验收。这些长期记录仍会累积。用户确认已验收任务可按既有入口清理，历史会话保留期限由用户指定。

@@ -1,6 +1,6 @@
 ---
 name: lucid-workflow
-description: Use when installing, upgrading, or troubleshooting Lucid Workflow, operating an existing CLI setup, or looking up MCP tools, state formats, and document forest maintenance.
+description: Use when preparing a Git commit under Lucid Workflow, recovering task or decision state, maintaining the document forest, or installing and troubleshooting the workflow.
 ---
 
 # Lucid Workflow
@@ -9,6 +9,8 @@ description: Use when installing, upgrading, or troubleshooting Lucid Workflow, 
 
 | 场景 | 操作入口 |
 | --- | --- |
+| 提交前扫描历史、核对任务状态、批量确认和清理 | [提交前核对](references/workflow.md#提交前核对) |
+| 中断后恢复、核对待验收任务和用户回复 | [恢复与复核](references/workflow.md#恢复提问与复核)、[任务维护](references/workflow.md#任务维护) |
 | 配置或诊断 MCP、查会话、任务、问答和交付复核的调用参数 | [MCP 接入与工具](references/mcp-service.md) |
 | 核对宿主加载入口、共享安装、会话目录和状态保留 | [路径与文件生命周期](references/paths.md) |
 | 维护既有 CLI 项目、查询状态命令或核对 YAML 格式 | [YAML 规范及 CLI 命令](references/yaml-schemas.md) |
@@ -22,4 +24,4 @@ description: Use when installing, upgrading, or troubleshooting Lucid Workflow, 
 
 ## 森林诊断
 
-定向定位、结构检查和架构查询的命令见[指导模板](assets/AGENTS.template.md)。结构检查退出码 `0` 表示通过，`1` 表示发现结构问题，`2` 表示配置或运行错误。架构查询展示当前森林记录的直接依赖和推导出的反向依赖，核实运行时调用时继续阅读源码。
+定向定位、结构检查、架构查询和异常修复见[森林与异常](references/workflow.md#森林与异常)。

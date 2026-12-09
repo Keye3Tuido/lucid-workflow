@@ -139,6 +139,11 @@ class PackageTests(unittest.TestCase):
         self.assertIn("扫描 Git 历史", text)
         self.assertIn("Git 历史不能单独作为验收依据", text)
         self.assertIn("批量确认", text)
+        for instructions in (text, workflow.split("## 提交前核对", 1)[1]):
+            pre_commit = instructions.split("## 森林", 1)[0]
+            tables = ("当前会话任务", "历史关联任务", "待用户指定")
+            table_positions = [pre_commit.index(title) for title in tables]
+            self.assertEqual(table_positions, sorted(table_positions))
         self.assertIn("git log", workflow)
         self.assertIn("git show", workflow)
         self.assertIn(".agent-workflow-audit.jsonl", workflow)

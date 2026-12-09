@@ -9,7 +9,7 @@ description: Use when preparing a Git commit under Lucid Workflow, recovering ta
 
 | 场景 | 操作入口 |
 | --- | --- |
-| 提交前扫描历史、核对任务状态、批量确认和清理 | [提交前核对](references/workflow.md#提交前核对) |
+| 提交前扫描历史、展示三张任务表、批量确认和清理 | [提交前核对](references/workflow.md#提交前核对) |
 | 中断后恢复、核对待验收任务和用户回复 | [恢复与复核](references/workflow.md#恢复提问与复核)、[任务维护](references/workflow.md#任务维护) |
 | 配置或诊断 MCP、查会话、任务、问答和交付复核的调用参数 | [MCP 接入与工具](references/mcp-service.md) |
 | 核对宿主加载入口、共享安装、会话目录和状态保留 | [路径与文件生命周期](references/paths.md) |

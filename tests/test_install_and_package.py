@@ -137,7 +137,8 @@ class PackageTests(unittest.TestCase):
         self.assertIn("references/workflow.md", text)
         self.assertIn("每次 Git 提交前", text)
         self.assertIn("扫描 Git 历史", text)
-        self.assertIn("Git 历史不能单独作为验收依据", text)
+        self.assertIn("历史提交已覆盖成果并通过复核", text)
+        self.assertIn("即使本次提交不覆盖", text)
         self.assertIn("批量确认", text)
         for instructions in (text, workflow.split("## 提交前核对", 1)[1]):
             pre_commit = instructions.split("## 森林", 1)[0]
@@ -146,6 +147,9 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(table_positions, sorted(table_positions))
         self.assertIn("git log", workflow)
         self.assertIn("git show", workflow)
+        self.assertIn("git merge-base --is-ancestor", workflow)
+        self.assertIn("符合条件时拟定验收，即使本次提交覆盖为「否」", workflow)
+        self.assertIn("已复核历史提交", workflow)
         self.assertIn(".agent-workflow-audit.jsonl", workflow)
         self.assertIn("..todos.yml.lock", workflow)
         self.assertIn("不重复确认", text)

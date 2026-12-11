@@ -3,6 +3,17 @@ on:
   release:
     types: [published]
 
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub Release tag to retry
+        required: true
+        type: string
+      attestations:
+        description: Generate PyPI digital attestations
+        default: true
+        type: boolean
+
 jobs:
   pypi:
     runs-on: ubuntu-latest
@@ -14,10 +25,22 @@ jobs:
       - name: Download the reviewed Python distributions
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
         run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
             --pattern '*.whl' --pattern '*.tar.gz' --dir packages
+      - name: Sign and upload on manual retry
+        if: github.event_name == 'workflow_dispatch' && inputs.attestations
+        run: |
+          python3 -m venv "$RUNNER_TEMP/publish"
+          export PATH="$RUNNER_TEMP/publish/bin:$PATH"
+          python -m pip install pypi-attestations==0.0.32 twine==7.0.0
+          pypi-attestations sign packages/*.whl packages/*.tar.gz
+          twine upload --non-interactive --attestations packages/*
       - uses: pypa/gh-action-pypi-publish@release/v1
+        if: github.event_name == 'release' || !inputs.attestations
         with:
           packages-dir: packages/
+          attestations: ${{ github.event_name == 'release' || inputs.attestations }}

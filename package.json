@@ -1,6 +1,6 @@
 {
-  "name": "lucid-workflow",
-  "version": "1.4.12",
+  "name": "lucid-workflow-mcp",
+  "version": "1.4.13",
   "description": "Shared agent workflow skill and MCP coordination service",
   "license": "MIT",
   "repository": "github:Keye3Tuido/lucid-workflow",

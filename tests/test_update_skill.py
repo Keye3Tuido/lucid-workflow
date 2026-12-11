@@ -88,7 +88,7 @@ class UpdateTests(unittest.TestCase):
             member.size = len(skill)
             archive.addfile(member, io.BytesIO(skill))
         wheel_url = "https://files.pythonhosted.org/packages/sample.whl"
-        npm_url = "https://registry.npmjs.org/lucid-workflow/-/lucid-workflow-1.0.0.tgz"
+        npm_url = "https://registry.npmjs.org/lucid-workflow-mcp/-/lucid-workflow-mcp-1.0.0.tgz"
         pypi = {"ownership": {"roles": [{"role": "Owner", "user": "Keye3Tuido"}]}, "info": {"version": "1.0.0"}, "urls": [{
             "filename": "lucid_workflow-1.0.0-py3-none-any.whl", "url": wheel_url,
             "digests": {"sha256": hashlib.sha256(wheel.getvalue()).hexdigest()}}]}

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lucid-workflow"
-version = "1.4.12"
+version = "1.4.13"
 description = "Shared agent workflow skill and MCP coordination service"
 readme = "README.md"
 license = "MIT"

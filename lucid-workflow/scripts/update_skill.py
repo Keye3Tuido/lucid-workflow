@@ -82,7 +82,7 @@ def registry_release(source: str) -> dict[str, str]:
     if source == "github":
         return fetch_latest_release()
     api = ("https://pypi.org/pypi/lucid-workflow/json" if source == "pypi"
-           else "https://registry.npmjs.org/lucid-workflow")
+           else "https://registry.npmjs.org/lucid-workflow-mcp")
     with urllib.request.urlopen(api, timeout=10) as response:
         data = json.load(response)
     if source == "pypi":
@@ -105,7 +105,7 @@ def registry_release(source: str) -> dict[str, str]:
         data = data["versions"][version]
         url = data["dist"]["tarball"]
         integrity = data["dist"]["integrity"]
-        if not integrity.startswith("sha512-") or url != f"https://registry.npmjs.org/lucid-workflow/-/lucid-workflow-{version}.tgz":
+        if not integrity.startswith("sha512-") or url != f"https://registry.npmjs.org/lucid-workflow-mcp/-/lucid-workflow-mcp-{version}.tgz":
             raise ValueError("无效的 npm 下载信息")
         digest = base64.b64decode(integrity[7:], validate=True).hex()
         if len(digest) != 128:
@@ -116,7 +116,7 @@ def registry_release(source: str) -> dict[str, str]:
 
 def download_package(url: str, directory: Path) -> Path:
     allowed = (f"https://github.com/{REPOSITORY}/releases/download/",
-               "https://files.pythonhosted.org/packages/", "https://registry.npmjs.org/lucid-workflow/-/")
+               "https://files.pythonhosted.org/packages/", "https://registry.npmjs.org/lucid-workflow-mcp/-/")
     if not url.startswith(allowed):
         raise ValueError("拒绝非预期仓库的下载地址")
     with urllib.request.urlopen(url, timeout=30) as response:

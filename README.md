@@ -72,7 +72,7 @@ lucid-workflow install
 也可以通过 npm 安装，npm 命令会调用本机 Python：
 
 ```sh
-npm install --global lucid-workflow
+npm install --global lucid-workflow-mcp
 lucid-workflow install
 ```
 

@@ -1,0 +1,11 @@
+# Generated and maintained by cleararch (auto: true). Components follow the source tree;
+# fix a layer by editing it, and set confirmed: true once the layers are right.
+# Set auto: false to stop automatic updates. Comments at the top or above a component are kept.
+version: 1
+auto: true
+confirmed: true
+layers: [adapters, frameworks, unclassified]
+components:
+  - { name: lucid-workflow-scripts, layer: adapters, path: lucid-workflow/scripts }
+  - { name: lucid-workflow-scripts-coordination, layer: frameworks, path: lucid-workflow/scripts/coordination }
+ignore: [benchmarks/**, tests/**]

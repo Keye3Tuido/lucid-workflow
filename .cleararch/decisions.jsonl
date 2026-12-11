@@ -1,0 +1,18 @@
+{"rule": "DEP-11", "decision": "来源选择集中在更新脚本，npm 启动器单独处理 Python 可执行文件选择。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-01", "decision": "更新器处理 Skill 分发，MCP 安装器继续维护服务环境。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-04", "decision": "两个发行清单与 Skill 使用 1.4.12，变更说明沿用 GitHub Release。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-06", "decision": "两个分发入口复用同一份 Skill、归档校验和安装流程。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CLS-01", "decision": "安装与查询都复用现有共享目录和服务生命周期。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "DEP-07", "decision": "变更限于分发适配与 MCP 安装入口。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CLS-03", "decision": "沿用 install、check、apply 命令并提供 update 同步服务。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "BND-02", "decision": "本次仅变更命令行入口，沿用结构化 JSON 输出。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "TST-02", "decision": "单元测试直接调用来源回退逻辑，两份实际分发包均在独立目录启动 MCP 服务。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-01", "decision": "本次变更集中在分发清单和架构记录。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CLS-01", "decision": "沿用现有安装和更新类的职责。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-06", "decision": "Python、npm 和独立下载继续共用一份 Skill 归档。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "DEP-07", "decision": "本次发行保持现有公开函数签名。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "TST-02", "decision": "本次使用仓库测试套件和分发包归档逐字节比对核验交付。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "DEP-11", "decision": "本次发行仅更新版本清单和项目架构记录，现有来源选择逻辑沿用。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-04", "decision": "Python、npm 和内嵌 Skill 的版本统一为 1.5.0。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CLS-03", "decision": "发布沿用现有命令接口。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "BND-02", "decision": "命令与服务边界继续使用现有数据格式。", "reason": "", "by": "agent", "date": "2026-12-11"}

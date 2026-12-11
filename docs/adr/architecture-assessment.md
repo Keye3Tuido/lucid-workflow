@@ -1,0 +1,424 @@
+# ADR: architecture assessment of lucid-workflow
+
+Status: maintained by cleararch. Sections 1-3 are regenerated from the code on every check; section 4 holds the decisions agents and people recorded with arch_record_decision.
+
+## 1. Context
+
+52 rules assessed: info 22, n/a 3, pass 21, review 5, warn 1.
+
+## 2. Results
+
+| Rule | Kind | Status | Finding |
+|---|---|---|---|
+| DEP-01 | auto | pass | dependencies point inward |
+| DEP-02 | auto | pass | no dependency cycles |
+| DEP-03 | auto | pass | no outward dependency; control flow outward goes through inner interfaces |
+| DEP-04 | auto | pass | inner layers do not construct outer types |
+| DEP-05 | auto | pass | inner layers use no forbidden libraries |
+| DEP-06 | measure | info | inner layers depend on abstractions or entities |
+| DEP-07 | auto | pass | no signature in an inner layer uses an outer-layer type |
+| DEP-08 | auto | pass | public entries are respected |
+| DEP-09 | auto | pass | adapters do not depend on frameworks implementations |
+| DEP-10 | auto | pass | no framework base classes or annotations inside |
+| DEP-11 | semantic | review | judged per change; see section 4 |
+| CMP-01 | semantic | review | judged per change; see section 4 |
+| CMP-02 | measure | info | 0 of 114 frequently co-changing file pairs cross component boundaries |
+| CMP-03 | measure | info | no interface has 8 or more methods |
+| CMP-04 | measure | warn | release metadata: package.json, pyproject.toml |
+| CMP-05 | measure | info | 2 components; toward CCP (split by change) |
+| CMP-06 | semantic | review | judged per change; see section 4 |
+| MET-01 | auto | pass | dependencies point at more stable components |
+| MET-02 | measure | info | stability and abstractness per component |
+| MET-03 | auto | pass | every component has D <= 0.3 |
+| MET-04 | measure | info | no component has both I and A |
+| MET-05 | auto | pass | no changing component in the zone of pain |
+| MET-06 | auto | pass | no component in the zone of uselessness |
+| MET-07 | measure | info | compared with v1.4.13: 0 components rose by more than 0.1 |
+| CLS-01 | semantic | review | judged per change; see section 4 |
+| CLS-02 | auto | pass | no type switches in inner layers |
+| CLS-03 | semantic | review | judged per change; see section 4 |
+| CLS-04 | measure | info | no module-level or static mutable state in inner layers |
+| STR-01 | measure | info | 0 of 2 component names are technical rather than business terms |
+| STR-02 | auto | pass | 0 components declare a public entry; none is bypassed |
+| STR-03 | measure | info | no build targets found; boundaries are not enforced by the build |
+| STR-04 | auto | pass | every source file belongs to a component |
+| BND-01 | measure | info | view and driver files are thin |
+| BND-02 | semantic | review | judged per change; see section 4 |
+| BND-03 | auto | pass | no SQL text in inner layers (ORM libraries are checked by DEP-05) |
+| BND-04 | measure | info | main holds 0 types and 0 branches |
+| BND-05 | measure | info | 0 partial boundaries (interface and its only implementations in one component) |
+| TST-01 | auto | pass | production code does not depend on tests |
+| TST-02 | measure | info | 0 test files exercise inner layers directly, 0 go through outer layers |
+| TST-03 | measure | info | 0 test references to component internals, 0 tests coupled to 8 or more production files |
+| TST-04 | auto | pass | no test-support code inside production components |
+| TST-05 | measure | info | 0 inner components have no tests; 0 platform ties in inner layers |
+| EMB-01 | auto | n/a | no hardware or platform layer detected |
+| EMB-02 | auto | n/a | no hardware or platform layer detected |
+| EMB-03 | auto | pass | no platform conditionals in inner layers |
+| EMB-04 | auto | n/a | no hardware or platform layer detected |
+| DEC-01 | measure | info | architecture debt: 0 baselined problems, 0 exceptions |
+| DEC-02 | measure | info | external libraries per layer; inner layers use 0 |
+| DEC-03 | measure | info | change rate per component (boundaries belong between different rates) |
+| DEC-04 | measure | info | 0 interfaces are neither implemented nor used; 0 have one implementation; 0 are used but implemented structurally or not at all |
+| DEC-05 | measure | info | 1 deployable units found |
+| DEC-06 | measure | info | decoupling mode: source-level (one deployable) |
+
+## 3. Metrics and features for decisions without a single answer
+
+### DEP-03
+
+no outward dependency; control flow outward goes through inner interfaces
+
+```json
+{
+  "inner_abstractions": 0,
+  "inner_abstractions_implemented_outside": 0,
+  "outward_dependencies": 0
+}
+```
+
+### DEP-06
+
+inner layers depend on abstractions or entities
+
+```json
+{
+  "cross_component_dependencies_from_inner_layers": 0,
+  "on_concrete_only": 0
+}
+```
+
+### CMP-02
+
+0 of 114 frequently co-changing file pairs cross component boundaries
+
+```json
+{
+  "co_changing_pairs": 114,
+  "pairs_across_components": 0,
+  "pairs_within_components": 114,
+  "window_days": 90
+}
+```
+
+### CMP-03
+
+no interface has 8 or more methods
+
+```json
+{
+  "interfaces": 0,
+  "max_methods": 0,
+  "wide_interfaces": 0
+}
+```
+
+### CMP-04
+
+release metadata: package.json, pyproject.toml
+
+```json
+{
+  "change_log": false,
+  "found": [
+    "package.json",
+    "pyproject.toml"
+  ],
+  "version_file": true
+}
+```
+- To decide: If other projects reuse this code, add a version and a change log.
+
+### CMP-05
+
+2 components; toward CCP (split by change)
+
+```json
+{
+  "co_changes": 114,
+  "components": 2,
+  "cross_component_co_changes": 22,
+  "files_per_component": {
+    "lucid-workflow-scripts": 13,
+    "lucid-workflow-scripts-coordination": 6
+  }
+}
+```
+
+### MET-02
+
+stability and abstractness per component
+
+```json
+{}
+```
+
+### MET-04
+
+no component has both I and A
+
+```json
+{
+  "mean": null,
+  "outliers": [],
+  "variance": null
+}
+```
+
+### MET-07
+
+compared with v1.4.13: 0 components rose by more than 0.1
+
+```json
+{
+  "changes": [],
+  "saved": [
+    "v1.4.12",
+    "v1.4.13"
+  ]
+}
+```
+
+### CLS-04
+
+no module-level or static mutable state in inner layers
+
+### STR-01
+
+0 of 2 component names are technical rather than business terms
+
+```json
+{
+  "component_names": [
+    "coordination",
+    "scripts"
+  ],
+  "technical": [],
+  "technical_ratio": 0.0
+}
+```
+
+### STR-02
+
+0 components declare a public entry; none is bypassed
+
+```json
+{
+  "components": 2,
+  "components_with_public_entry": []
+}
+```
+
+### STR-03
+
+no build targets found; boundaries are not enforced by the build
+
+```json
+{
+  "targets": 0
+}
+```
+
+### BND-01
+
+view and driver files are thin
+
+### BND-04
+
+main holds 0 types and 0 branches
+
+```json
+{
+  "branches": 0,
+  "main_files": 0,
+  "types": 0
+}
+```
+
+### BND-05
+
+0 partial boundaries (interface and its only implementations in one component)
+
+### TST-02
+
+0 test files exercise inner layers directly, 0 go through outer layers
+
+```json
+{
+  "test_files": 16,
+  "test_only_inner_layers": 0,
+  "tests_through_outer_layers": 0
+}
+```
+- To decide: Do business-rule tests call use cases directly, without UI, database or framework?
+
+### TST-03
+
+0 test references to component internals, 0 tests coupled to 8 or more production files
+
+```json
+{
+  "tests_coupled_to_many_files": 0,
+  "tests_using_internals": 0
+}
+```
+
+### TST-05
+
+0 inner components have no tests; 0 platform ties in inner layers
+
+```json
+{
+  "inner_components": [],
+  "platform_ties_in_inner": 0,
+  "without_tests": []
+}
+```
+
+### DEC-01
+
+architecture debt: 0 baselined problems, 0 exceptions
+
+```json
+{
+  "baseline_debt": 0,
+  "exceptions": 0,
+  "expired_exceptions": 0
+}
+```
+
+### DEC-02
+
+external libraries per layer; inner layers use 0
+
+```json
+{
+  "adapters": [
+    "__future__",
+    "argparse",
+    "base64",
+    "check_doc_forest",
+    "collections",
+    "context_cache",
+    "contextlib",
+    "copy",
+    "datetime",
+    "fcntl",
+    "hashlib",
+    "http",
+    "install_links",
+    "json",
+    "module_model",
+    "msvcrt",
+    "node:child_process",
+    "node:path",
+    "os",
+    "pathlib",
+    "re",
+    "shutil",
+    "sqlite3",
+    "stat",
+    "state_audit",
+    "subprocess",
+    "sys",
+    "tarfile",
+    "tempfile",
+    "typing"
+  ],
+  "frameworks": [
+    "__future__",
+    "argparse",
+    "asyncio",
+    "check_doc_forest",
+    "contextlib",
+    "coordination",
+    "datetime",
+    "fcntl",
+    "forest_context",
+    "hashlib",
+    "json",
+    "logging",
+    "mcp",
+    "mcp_types",
+    "msvcrt",
+    "os",
+    "pathlib",
+    "re",
+    "signal",
+    "sqlite3",
+    "state_files",
+    "subprocess",
+    "sys",
+    "tempfile",
+    "time",
+    "typing",
+    "uuid",
+    "uvicorn",
+    "venv",
+    "yaml_common"
+  ]
+}
+```
+
+### DEC-03
+
+change rate per component (boundaries belong between different rates)
+
+```json
+{
+  "commits_per_component": {
+    "lucid-workflow-scripts": 6,
+    "lucid-workflow-scripts-coordination": 6
+  },
+  "window_days": 90
+}
+```
+
+### DEC-04
+
+0 interfaces are neither implemented nor used; 0 have one implementation; 0 are used but implemented structurally or not at all
+
+```json
+{
+  "interfaces": 0,
+  "unused": 0,
+  "used_without_explicit_implementation": 0,
+  "with_one_explicit_implementation": 0
+}
+```
+
+### DEC-05
+
+1 deployable units found
+
+```json
+{
+  "deployable_units": [
+    "."
+  ]
+}
+```
+
+### DEC-06
+
+decoupling mode: source-level (one deployable)
+
+```json
+{
+  "build_targets": 0,
+  "components": 2,
+  "decoupling_mode": "source-level (one deployable)"
+}
+```
+
+## 4. Recorded decisions
+
+- **DEP-11** (2026-12-11, agent): 来源选择集中在更新脚本，npm 启动器单独处理 Python 可执行文件选择。
+- **CMP-01** (2026-12-11, agent): 更新器处理 Skill 分发，MCP 安装器继续维护服务环境。
+- **CMP-04** (2026-12-11, agent): 两个发行清单与 Skill 使用 1.4.12，变更说明沿用 GitHub Release。
+- **CMP-06** (2026-12-11, agent): 两个分发入口复用同一份 Skill、归档校验和安装流程。
+- **CLS-01** (2026-12-11, agent): 安装与查询都复用现有共享目录和服务生命周期。
+- **DEP-07** (2026-12-11, agent): 变更限于分发适配与 MCP 安装入口。
+- **CLS-03** (2026-12-11, agent): 沿用 install、check、apply 命令并提供 update 同步服务。
+- **BND-02** (2026-12-11, agent): 本次仅变更命令行入口，沿用结构化 JSON 输出。
+- **TST-02** (2026-12-11, agent): 单元测试直接调用来源回退逻辑，两份实际分发包均在独立目录启动 MCP 服务。

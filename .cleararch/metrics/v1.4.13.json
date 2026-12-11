@@ -1,0 +1,28 @@
+{
+  "format": 1,
+  "version": "v1.4.13",
+  "components": {
+    "lucid-workflow-scripts": {
+      "name": "lucid-workflow-scripts",
+      "fan_in": 0,
+      "fan_out": 0,
+      "instability": null,
+      "classes": 11,
+      "abstracts": 0,
+      "abstractness": 0.0,
+      "distance": null,
+      "zone": null
+    },
+    "lucid-workflow-scripts-coordination": {
+      "name": "lucid-workflow-scripts-coordination",
+      "fan_in": 0,
+      "fan_out": 0,
+      "instability": null,
+      "classes": 23,
+      "abstracts": 0,
+      "abstractness": 0.0,
+      "distance": null,
+      "zone": null
+    }
+  }
+}

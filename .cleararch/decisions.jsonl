@@ -16,3 +16,8 @@
 {"rule": "CMP-04", "decision": "Python、npm 和内嵌 Skill 的版本统一为 1.5.0。", "reason": "", "by": "agent", "date": "2026-12-11"}
 {"rule": "CLS-03", "decision": "发布沿用现有命令接口。", "reason": "", "by": "agent", "date": "2026-12-11"}
 {"rule": "BND-02", "decision": "命令与服务边界继续使用现有数据格式。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-01", "decision": "1.5.1 的工作流分别处理两个仓库的上传。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CLS-01", "decision": "本次变更位于发布流程和版本清单。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "CMP-06", "decision": "两种安装包继续复用 Skill，工作流下载已经审核的发行附件。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "DEP-07", "decision": "本次发布流程沿用现有工具接口。", "reason": "", "by": "agent", "date": "2026-12-11"}
+{"rule": "TST-02", "decision": "包内 Skill 对比、更新入口和源码测试覆盖本次发布核验。", "reason": "", "by": "agent", "date": "2026-12-11"}

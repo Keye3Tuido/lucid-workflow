@@ -1,4 +1,4 @@
-name: Publish release assets to PyPI
+name: Publish release assets to PyPI and npm
 on:
   release:
     types: [published]
@@ -9,6 +9,13 @@ on:
         description: Published GitHub Release tag to retry
         required: true
         type: string
+      registry:
+        description: Registry to retry
+        type: choice
+        default: pypi
+        options:
+          - pypi
+          - npm
       attestations:
         description: Generate PyPI digital attestations
         default: true
@@ -16,6 +23,7 @@ on:
 
 jobs:
   pypi:
+    if: github.event_name == 'release' || inputs.registry == 'pypi'
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -44,3 +52,29 @@ jobs:
         with:
           packages-dir: packages/
           attestations: ${{ github.event_name == 'release' || inputs.attestations }}
+
+  npm:
+    if: github.event_name == 'release' || inputs.registry == 'npm'
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Publish the reviewed npm tarball
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = false
+          version="${RELEASE_TAG#v}"
+          tarball="lucid-workflow-mcp-${version}.tgz"
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$tarball"
+          tar -xOzf "$tarball" package/package.json | jq -e --arg version "$version" \
+            '.name == "lucid-workflow-mcp" and .version == $version'
+          npm publish "./$tarball" --access public --ignore-scripts --registry=https://registry.npmjs.org

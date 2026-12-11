@@ -22,7 +22,7 @@ Status: maintained by cleararch. Sections 1-3 are regenerated from the code on e
 | DEP-10 | auto | pass | no framework base classes or annotations inside |
 | DEP-11 | semantic | review | judged per change; see section 4 |
 | CMP-01 | semantic | review | judged per change; see section 4 |
-| CMP-02 | measure | info | 0 of 114 frequently co-changing file pairs cross component boundaries |
+| CMP-02 | measure | info | 0 of 119 frequently co-changing file pairs cross component boundaries |
 | CMP-03 | measure | info | no interface has 8 or more methods |
 | CMP-04 | measure | warn | release metadata: package.json, pyproject.toml |
 | CMP-05 | measure | info | 2 components; toward CCP (split by change) |
@@ -33,7 +33,7 @@ Status: maintained by cleararch. Sections 1-3 are regenerated from the code on e
 | MET-04 | measure | info | no component has both I and A |
 | MET-05 | auto | pass | no changing component in the zone of pain |
 | MET-06 | auto | pass | no component in the zone of uselessness |
-| MET-07 | measure | info | compared with v1.4.13: 0 components rose by more than 0.1 |
+| MET-07 | measure | info | compared with v1.5.0: 0 components rose by more than 0.1 |
 | CLS-01 | semantic | review | judged per change; see section 4 |
 | CLS-02 | auto | pass | no type switches in inner layers |
 | CLS-03 | semantic | review | judged per change; see section 4 |
@@ -90,13 +90,13 @@ inner layers depend on abstractions or entities
 
 ### CMP-02
 
-0 of 114 frequently co-changing file pairs cross component boundaries
+0 of 119 frequently co-changing file pairs cross component boundaries
 
 ```json
 {
-  "co_changing_pairs": 114,
+  "co_changing_pairs": 119,
   "pairs_across_components": 0,
-  "pairs_within_components": 114,
+  "pairs_within_components": 119,
   "window_days": 90
 }
 ```
@@ -135,7 +135,7 @@ release metadata: package.json, pyproject.toml
 
 ```json
 {
-  "co_changes": 114,
+  "co_changes": 119,
   "components": 2,
   "cross_component_co_changes": 22,
   "files_per_component": {
@@ -167,14 +167,15 @@ no component has both I and A
 
 ### MET-07
 
-compared with v1.4.13: 0 components rose by more than 0.1
+compared with v1.5.0: 0 components rose by more than 0.1
 
 ```json
 {
   "changes": [],
   "saved": [
     "v1.4.12",
-    "v1.4.13"
+    "v1.4.13",
+    "v1.5.0"
   ]
 }
 ```
@@ -422,3 +423,12 @@ decoupling mode: source-level (one deployable)
 - **CLS-03** (2026-12-11, agent): 沿用 install、check、apply 命令并提供 update 同步服务。
 - **BND-02** (2026-12-11, agent): 本次仅变更命令行入口，沿用结构化 JSON 输出。
 - **TST-02** (2026-12-11, agent): 单元测试直接调用来源回退逻辑，两份实际分发包均在独立目录启动 MCP 服务。
+- **CMP-01** (2026-12-11, agent): 本次变更集中在分发清单和架构记录。
+- **CLS-01** (2026-12-11, agent): 沿用现有安装和更新类的职责。
+- **CMP-06** (2026-12-11, agent): Python、npm 和独立下载继续共用一份 Skill 归档。
+- **DEP-07** (2026-12-11, agent): 本次发行保持现有公开函数签名。
+- **TST-02** (2026-12-11, agent): 本次使用仓库测试套件和分发包归档逐字节比对核验交付。
+- **DEP-11** (2026-12-11, agent): 本次发行仅更新版本清单和项目架构记录，现有来源选择逻辑沿用。
+- **CMP-04** (2026-12-11, agent): Python、npm 和内嵌 Skill 的版本统一为 1.5.0。
+- **CLS-03** (2026-12-11, agent): 发布沿用现有命令接口。
+- **BND-02** (2026-12-11, agent): 命令与服务边界继续使用现有数据格式。

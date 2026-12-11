@@ -1,4 +1,8 @@
+import base64
+import hashlib
+import io
 import json
+import tarfile
 import os
 import sys
 import tempfile
@@ -11,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "lucid-workflow" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from update_skill import RELEASE_API, apply_package, fetch_latest_release, inspect_update, main, parse_version
+from update_skill import resolve_update, RELEASE_API, apply_package, fetch_latest_release, inspect_update, main, parse_version
 
 
 class UpdateTests(unittest.TestCase):
@@ -31,12 +35,16 @@ class UpdateTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def package(self, version="1.0.0", unsafe=False):
+    def package(self, version="1.0.0", unsafe=False, installer=True):
         path = self.base / "lucid-workflow.skill"
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("lucid-workflow/SKILL.md", "---\nname: lucid-workflow\ndescription: test\n---\n")
             archive.writestr("lucid-workflow/VERSION", version + "\n")
             archive.writestr("lucid-workflow/scripts/tool.py", "print('ok')\n")
+            archive.writestr("lucid-workflow/scripts/install.py", "")
+            archive.writestr("lucid-workflow/scripts/coordination/requirements.txt", "")
+            if installer:
+                archive.writestr("lucid-workflow/scripts/coordination/install_mcp.py", "")
             if unsafe:
                 archive.writestr("../escape.txt", "bad\n")
         return path
@@ -68,6 +76,55 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(urlopen.call_args.kwargs["timeout"], 30)
         urlopen.assert_called_once()
         self.assertEqual(release, self.release)
+
+    def test_registry_packages_and_ordered_fallback(self):
+        skill = self.package().read_bytes()
+        wheel = io.BytesIO()
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("lucid_workflow_payload/lucid-workflow.skill", skill)
+        tgz = io.BytesIO()
+        with tarfile.open(fileobj=tgz, mode="w:gz") as archive:
+            member = tarfile.TarInfo("package/dist/lucid-workflow.skill")
+            member.size = len(skill)
+            archive.addfile(member, io.BytesIO(skill))
+        wheel_url = "https://files.pythonhosted.org/packages/sample.whl"
+        npm_url = "https://registry.npmjs.org/lucid-workflow/-/lucid-workflow-1.0.0.tgz"
+        pypi = {"ownership": {"roles": [{"role": "Owner", "user": "Keye3Tuido"}]}, "info": {"version": "1.0.0"}, "urls": [{
+            "filename": "lucid_workflow-1.0.0-py3-none-any.whl", "url": wheel_url,
+            "digests": {"sha256": hashlib.sha256(wheel.getvalue()).hexdigest()}}]}
+        integrity = base64.b64encode(hashlib.sha512(tgz.getvalue()).digest()).decode()
+        npm = {"maintainers": [{"name": "keye3tuido"}], "dist-tags": {"latest": "1.0.0"},
+               "versions": {"1.0.0": {"dist": {"tarball": npm_url, "integrity": "sha512-" + integrity}}}}
+        for expected in ("pypi", "npm", "github"):
+            with self.subTest(expected=expected):
+                responses = [json.dumps(pypi).encode(), wheel.getvalue() if expected == "pypi" else b"corrupt"]
+                if expected != "pypi":
+                    responses.extend([json.dumps(npm).encode(), tgz.getvalue() if expected == "npm" else b"bad"])
+                if expected == "github":
+                    responses.append(skill)
+                (self.installed / "VERSION").write_text("0.9.0")
+                with (mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(r) for r in responses]) as fetch,
+                      mock.patch("update_skill.fetch_latest_release", return_value=self.release) as github):
+                    status = resolve_update(self.installed, "apply", self.base)
+                    self.assertEqual(status["source"], expected)
+                    self.assertEqual(fetch.call_count, len(responses))
+                    self.assertEqual(github.called, expected == "github")
+                    self.assertEqual((self.installed / "VERSION").read_text().strip(), "1.0.0")
+
+    def test_foreign_registry_owners_fall_back_to_repository(self):
+        metadata = [{"ownership": {"roles": [{"role": "Owner", "user": "other"}]}},
+                    {"maintainers": [{"name": "other"}]}]
+        with (mock.patch("urllib.request.urlopen", side_effect=[io.BytesIO(json.dumps(x).encode()) for x in metadata]),
+              mock.patch("update_skill.fetch_latest_release", return_value=self.release)):
+            status = resolve_update(self.installed, "check", self.base)
+        self.assertEqual(status["source"], "github")
+
+    def test_unavailable_sources_leave_installation_intact(self):
+        with mock.patch("update_skill.registry_release", side_effect=OSError("offline")) as lookup:
+            with self.assertRaisesRegex(ValueError, "pypi.*npm.*github"):
+                resolve_update(self.installed, "apply", self.base)
+            self.assertEqual(lookup.call_args_list, [mock.call(s) for s in ("pypi", "npm", "github")])
+        self.assertEqual((self.installed / "VERSION").read_text().strip(), "0.9.0")
 
     def test_apply_preserves_backup_and_replaces_version(self):
         result = apply_package(self.package(), self.installed, "v1.0.0")
@@ -102,6 +159,21 @@ class UpdateTests(unittest.TestCase):
             apply_package(self.package(unsafe=True), self.installed, "v1.0.0")
         self.assertEqual((self.installed / "VERSION").read_bytes(), before)
         self.assertFalse((self.base / "escape.txt").exists())
+
+    def test_missing_installer_does_not_replace_installation(self):
+        with self.assertRaisesRegex(ValueError, "install_mcp.py"):
+            apply_package(self.package(installer=False), self.installed, "1.0.0")
+        self.assertEqual((self.installed / "VERSION").read_text().strip(), "0.9.0")
+
+    def test_corrupt_script_falls_back_before_replacement(self):
+        package = self.package()
+        damaged = self.base / "damaged.skill"
+        damaged.write_bytes(package.read_bytes().replace(b"print('ok')", b"print('xx')"))
+        with (mock.patch("update_skill.registry_release", return_value=self.release),
+              mock.patch("update_skill.download_package", return_value=package),
+              mock.patch("update_skill.skill_from_artifact", side_effect=[damaged, package])):
+            status = resolve_update(self.installed, "apply", self.base)
+        self.assertEqual(status["source"], "npm")
 
     def test_version_mismatch_does_not_replace_installation(self):
         with self.assertRaises(ValueError):

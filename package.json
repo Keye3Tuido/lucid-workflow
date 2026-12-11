@@ -1,0 +1,9 @@
+{
+  "name": "lucid-workflow",
+  "version": "1.4.12",
+  "description": "Shared agent workflow skill and MCP coordination service",
+  "license": "MIT",
+  "repository": "github:Keye3Tuido/lucid-workflow",
+  "bin": { "lucid-workflow": "lucid-workflow/scripts/npm-cli.cjs" },
+  "files": ["dist/lucid-workflow.skill", "lucid-workflow/scripts/npm-cli.cjs", "lucid-workflow/scripts/update_skill.py"]
+}

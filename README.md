@@ -60,26 +60,43 @@ Forest 会根据当前任务找出相关模块、源码、测试和具体行号�
 
 ## 快速开始
 
-### 1. 下载并解包
+### 安装
 
-从 [最新 Release](https://github.com/Keye3Tuido/lucid-workflow/releases/latest) 下载 `lucid-workflow.skill`，然后运行：
+需要 Python 3.10 或更高版本。优先从 PyPI 安装，可在 Python 虚拟环境中运行：
 
-```bash
-mkdir -p ./forest-package
-unzip lucid-workflow.skill -d ./forest-package
+```sh
+python -m pip install --upgrade lucid-workflow
+lucid-workflow install
 ```
 
-### 2. 一条命令完成默认安装
+也可以通过 npm 安装，npm 命令会调用本机 Python：
 
-```bash
-python3 ./forest-package/lucid-workflow/scripts/coordination/install_mcp.py
+```sh
+npm install --global lucid-workflow
+lucid-workflow install
+```
+
+以上两种入口使用包内的 Skill。如果只有源码更新脚本，可以用一条命令自动按 PyPI → npm → GitHub Release 获取并安装：
+
+```sh
+python3 lucid-workflow/scripts/update_skill.py install
+```
+
+手动使用 [GitHub Release](https://github.com/Keye3Tuido/lucid-workflow/releases/latest) 时，下载并解压 `lucid-workflow.skill`，运行：
+
+```sh
+python3 lucid-workflow/scripts/coordination/install_mcp.py
 ```
 
 这条命令会准备默认 MCP 服务、安装共享 Skill，并复用或启动唯一的后台实例。首次使用时，按宿主支持的方式注册返回的服务地址；已有宿主规则会保留。
 
 支持 Codex、Claude Code、Kiro、DeepSeek、Kimi 和 Kimi Code 的 Skill 接入。MCP 的实际使用以宿主对 Streamable HTTP 的支持和真实加载结果为准。
 
-### 3. 开始第一个任务
+### 更新
+
+`lucid-workflow check` 查询版本，`lucid-workflow update` 更新共享 Skill 并同步默认 MCP 服务。查询按 PyPI、npm、GitHub Release 的顺序采用首个可用来源；该来源的版本等于或低于本地版本时保留本地版本。下载或包校验失败时继续尝试下一来源。通过 Release 安装的用户可直接调用共享目录中的 `scripts/update_skill.py` 执行相同操作。
+
+### 开始第一个任务
 
 在已接入的 Agent 会话中输入：
 
@@ -104,6 +121,18 @@ Lucid Workflow 不能保证模型永远正确，也不能阻止所有网络故�
 - [Forest 内容摘写指南](lucid-workflow/references/content-guidance.md)
 - [验证记录](lucid-workflow/references/mcp-validation.md)
 - [CLI 与 MCP 性能对比](benchmarks/mcp-cli-performance.md)
+
+## 构建发行包
+
+将 `lucid-workflow/VERSION`、`pyproject.toml` 和 `package.json` 的版本保持一致。从包含本次 Skill 变更的 Git 提交生成发行资产，再构建两个携带相同资产的包：
+
+```sh
+git archive --format=zip --output=dist/lucid-workflow.skill HEAD lucid-workflow
+python -m build --outdir build/packages
+npm pack --pack-destination build/packages
+```
+
+发布时，PyPI 使用 wheel 和源码包，npm 使用生成的 tgz，GitHub Release 附上 `dist/lucid-workflow.skill`。
 
 ## 开发验证
 

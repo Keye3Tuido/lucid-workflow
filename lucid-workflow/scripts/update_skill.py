@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Check the latest GitHub release and safely update the shared Skill."""
+"""Install or update the shared Skill from PyPI, npm, or GitHub Releases."""
 
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import stat
+import subprocess
+import sys
+import tarfile
 import tempfile
 import urllib.request
 import uuid
@@ -72,15 +78,75 @@ def inspect_update(installed_root: Path, release: dict[str, Any]) -> dict[str, A
     }
 
 
+def registry_release(source: str) -> dict[str, str]:
+    if source == "github":
+        return fetch_latest_release()
+    api = ("https://pypi.org/pypi/lucid-workflow/json" if source == "pypi"
+           else "https://registry.npmjs.org/lucid-workflow")
+    with urllib.request.urlopen(api, timeout=10) as response:
+        data = json.load(response)
+    if source == "pypi":
+        owners = (role["user"].casefold() for role in data["ownership"]["roles"] if role["role"] == "Owner")
+        if "keye3tuido" not in owners:
+            raise ValueError("PyPI 项目所有者不匹配")
+        version = data["info"]["version"]
+        filename = f"lucid_workflow-{version}-py3-none-any.whl"
+        artifact = next((f for f in data["urls"] if f["filename"] == filename and not f.get("yanked")), None)
+        if artifact is None:
+            raise ValueError("缺少通用 wheel")
+        url = artifact["url"]
+        digest = artifact["digests"]["sha256"]
+        if not re.fullmatch(r"[a-f0-9]{64}", digest) or not url.startswith("https://files.pythonhosted.org/packages/"):
+            raise ValueError("无效的 PyPI 下载信息")
+    else:
+        if not any(account["name"] == "keye3tuido" for account in data["maintainers"]):
+            raise ValueError("npm 项目维护者不匹配")
+        version = data["dist-tags"]["latest"]
+        data = data["versions"][version]
+        url = data["dist"]["tarball"]
+        integrity = data["dist"]["integrity"]
+        if not integrity.startswith("sha512-") or url != f"https://registry.npmjs.org/lucid-workflow/-/lucid-workflow-{version}.tgz":
+            raise ValueError("无效的 npm 下载信息")
+        digest = base64.b64decode(integrity[7:], validate=True).hex()
+        if len(digest) != 128:
+            raise ValueError("无效的 npm SHA-512")
+    parse_version(version)
+    return {"version": version, "asset_url": url, "release_url": api, "digest": digest}
+
+
 def download_package(url: str, directory: Path) -> Path:
-    if not url.startswith(f"https://github.com/{REPOSITORY}/releases/download/"):
+    allowed = (f"https://github.com/{REPOSITORY}/releases/download/",
+               "https://files.pythonhosted.org/packages/", "https://registry.npmjs.org/lucid-workflow/-/")
+    if not url.startswith(allowed):
         raise ValueError("拒绝非预期仓库的下载地址")
-    request = urllib.request.Request(url, headers={"User-Agent": "lucid-workflow-update"})
-    package = directory / ASSET_NAME
-    with urllib.request.urlopen(request, timeout=30) as response:
+    with urllib.request.urlopen(url, timeout=30) as response:
         content = response.read(MAX_PACKAGE_BYTES + 1)
     if len(content) > MAX_PACKAGE_BYTES:
         raise ValueError("发布资产超过 20 MB 限制")
+    package = directory / "download"
+    package.write_bytes(content)
+    return package
+
+
+def skill_from_artifact(source: str, artifact: Path, digest: str) -> Path:
+    if source == "github":
+        return artifact
+    algorithm = "sha256" if source == "pypi" else "sha512"
+    if hashlib.new(algorithm, artifact.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"{source} 下载摘要不匹配")
+    if source == "pypi":
+        with zipfile.ZipFile(artifact) as archive:
+            member = archive.getinfo("lucid_workflow_payload/" + ASSET_NAME)
+            if member.file_size > MAX_PACKAGE_BYTES:
+                raise ValueError("Skill 过大")
+            content = archive.read(member)
+    else:
+        with tarfile.open(artifact, "r:gz") as archive:
+            member = archive.getmember("package/dist/" + ASSET_NAME)
+            if not member.isfile() or member.size > MAX_PACKAGE_BYTES:
+                raise ValueError("无效的 Skill 文件")
+            content = archive.extractfile(member).read()
+    package = artifact.with_name(ASSET_NAME)
     package.write_bytes(content)
     return package
 
@@ -90,15 +156,24 @@ def validate_package(package: Path, expected_version: str) -> None:
         raise ValueError("发布资产不是合法 ZIP 包")
     with zipfile.ZipFile(package) as archive:
         names = archive.namelist()
+        if sum(info.file_size for info in archive.infolist()) > MAX_PACKAGE_BYTES:
+            raise ValueError("Skill 解压后超过 20 MB")
         for info in archive.infolist():
             path = PurePosixPath(info.filename)
-            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "lucid-workflow":
+            if "\\" in info.filename or ":" in info.filename or path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "lucid-workflow":
                 raise ValueError(f"压缩包包含不安全路径: {info.filename}")
             if stat.S_ISLNK(info.external_attr >> 16):
                 raise ValueError("压缩包不得包含符号链接")
-        for required in ("lucid-workflow/SKILL.md", "lucid-workflow/VERSION"):
+        for required in (
+            "lucid-workflow/SKILL.md", "lucid-workflow/VERSION",
+            "lucid-workflow/scripts/coordination/install_mcp.py",
+            "lucid-workflow/scripts/coordination/requirements.txt",
+            "lucid-workflow/scripts/install.py",
+        ):
             if required not in names:
                 raise ValueError(f"压缩包缺少 {required}")
+        if archive.testzip() is not None:
+            raise ValueError("Skill 文件完整性校验失败")
         version = archive.read("lucid-workflow/VERSION").decode("utf-8").strip()
         if parse_version(version) != parse_version(expected_version):
             raise ValueError(f"包版本 {version} 与 release {expected_version} 不一致")
@@ -133,28 +208,57 @@ def apply_package(package: Path, installed_root: Path, expected_version: str) ->
         shutil.rmtree(temporary, ignore_errors=True)
 
 
-def main() -> int:
+def resolve_update(root: Path, action: str, directory: Path) -> dict[str, Any]:
+    errors = []
+    for source in ("pypi", "npm", "github"):
+        try:
+            release = registry_release(source)
+            status = {**inspect_update(root, release), "source": source}
+            if action == "check" or not status["update_available"]:
+                return status
+            artifact = download_package(release["asset_url"], directory)
+            package = skill_from_artifact(source, artifact, release.get("digest", ""))
+            validate_package(package, release["version"])
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, EOFError,
+                http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile) as exc:
+            errors.append(f"{source}: {exc}")
+            continue
+        return {**status, **apply_package(package, root, release["version"])}
+    raise ValueError("；".join(errors))
+
+
+def packaged_main() -> int:
+    bundle = Path(__file__).resolve().parents[1] / "lucid_workflow_payload" / ASSET_NAME
+    return main(bundle)
+
+
+def main(default_bundle: Path | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("check", "apply"))
-    parser.add_argument(
-        "--installed-root",
-        type=Path,
-        default=Path("~/.agents/skills/lucid-workflow"),
-    )
+    parser.add_argument("action", choices=("install", "check", "apply", "update"))
+    parser.add_argument("--installed-root", type=Path, default=Path("~/.agents/skills/lucid-workflow"))
+    parser.add_argument("--bundle", type=Path, default=default_bundle, help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     try:
         root = Path(os.path.abspath(arguments.installed_root.expanduser()))
-        release = fetch_latest_release()
-        status = inspect_update(root, release)
-        if arguments.action == "check" or not status["update_available"]:
-            print(json.dumps(status, ensure_ascii=False))
-            return 0
-        with tempfile.TemporaryDirectory(prefix="lucid-workflow-download-") as directory:
-            package = download_package(release["asset_url"], Path(directory))
-            result = apply_package(package, root, release["version"])
-        print(json.dumps({**status, **result}, ensure_ascii=False))
+        if root.is_symlink():
+            raise ValueError("共享 Skill 根目录不得是符号链接")
+        if arguments.action in ("install", "update") and root != Path.home() / ".agents/skills/lucid-workflow":
+            raise ValueError("install 和 update 使用宿主共享目录")
+        if arguments.action == "install" and arguments.bundle:
+            with zipfile.ZipFile(arguments.bundle) as archive:
+                version = archive.read("lucid-workflow/VERSION").decode().strip()
+            if parse_version(version) > parse_version(installed_version(root)):
+                apply_package(arguments.bundle, root, version)
+            status = {"source": "bundle", "version": installed_version(root)}
+        else:
+            with tempfile.TemporaryDirectory(prefix="lucid-workflow-download-") as directory:
+                status = resolve_update(root, arguments.action, Path(directory))
+        if arguments.action in ("install", "update"):
+            installer = root / "scripts" / "coordination" / "install_mcp.py"
+            subprocess.run([sys.executable, "-B", str(installer)], check=True)
+        print(json.dumps(status, ensure_ascii=False))
         return 0
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
 

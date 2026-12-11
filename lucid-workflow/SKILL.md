@@ -18,6 +18,8 @@ description: Use when preparing a Git commit under Lucid Workflow, recovering ta
 
 ## 安装与更新
 
+通过 PyPI 或 npm 安装 `lucid-workflow` 后运行 `lucid-workflow install` 安装默认 MCP 服务。用 `lucid-workflow update` 按 PyPI、npm、GitHub Release 的顺序获取更新并同步服务。
+
 从解包后的 Skill 目录运行 `python3 scripts/install.py --host auto`，按[宿主路径](references/paths.md)核对实际加载和工具接入。`--host all` 安装全部受支持的宿主，`--use-existing` 复用已有共享安装。Kimi／Kimi Code 直接使用共享实体。需要单独管理链接时，使用 `scripts/install_links.py`。
 
 按常驻规则运行 `python3 scripts/update_skill.py check`。更新后按[路径与文件生命周期](references/paths.md)复核宿主指导。

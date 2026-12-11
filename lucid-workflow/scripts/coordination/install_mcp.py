@@ -42,16 +42,6 @@ def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
     state_directory = state_directory.resolve()
     state_directory.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
-    completed = subprocess.run(
-        [sys.executable, "-B", str(SCRIPTS / "install.py"), "--host", host, "--use-existing"],
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        raise RuntimeError(completed.stderr.strip() or completed.stdout.strip())
-
     venv_directory = state_directory / "venv"
     python = service_python(venv_directory)
     if not python.is_file():
@@ -75,6 +65,16 @@ def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
             check=True,
         )
         marker.write_text(digest + "\n", encoding="utf-8")
+
+    completed = subprocess.run(
+        [str(python), "-B", str(SCRIPTS / "install.py"), "--host", host, "--use-existing"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(completed.stderr.strip() or completed.stdout.strip())
 
     control = SCRIPTS / "coordination" / "service_control.py"
     status = run_json([str(python), "-B", str(control), "status", "--state-dir", str(state_directory)], environment)

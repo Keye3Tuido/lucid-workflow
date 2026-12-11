@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lucid-workflow"
+version = "1.4.12"
+description = "Shared agent workflow skill and MCP coordination service"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+
+[project.urls]
+Repository = "https://github.com/Keye3Tuido/lucid-workflow"
+
+[project.scripts]
+lucid-workflow = "lucid_workflow_cli.update_skill:packaged_main"
+
+[tool.setuptools]
+packages = ["lucid_workflow_cli", "lucid_workflow_payload"]
+package-dir = {lucid_workflow_cli = "lucid-workflow/scripts", lucid_workflow_payload = "dist"}
+include-package-data = false
+
+[tool.setuptools.package-data]
+lucid_workflow_payload = ["lucid-workflow.skill"]

@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sys
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -244,7 +245,8 @@ def validate_requirements_data(data: Any) -> list[str]:
         if reviewed_at is None and results:
             errors.append("有复核结果时必须有 reviewed_at")
         if reviewed_at is not None and set(result_ids) != set(ids):
-            errors.append("本轮复核必须恰好覆盖全部有效要求")
+            missing = sorted(set(ids) - set(result_ids))
+            errors.append("本轮复核必须恰好覆盖全部有效要求" + ("，缺少 " + ", ".join(missing) if missing else "，含无效编号"))
     return errors
 
 
@@ -426,7 +428,8 @@ def ensure_todos_gitignore(path: Path) -> None:
     atomic_write_text(ignore_path, current + separator + addition)
 
 
-def mutate(path: Path, kind: str, operation: Callable[[Any], Any], arguments: Any) -> Any:
+def mutate(path: Path, kind: str, operation: Callable[[Any], Any], arguments: Any,
+           *, write_context: Callable[[dict], AbstractContextManager] | None = None) -> Any:
     def write() -> Any:
         data = load_valid(path, kind)
         if kind == "todos":
@@ -437,7 +440,8 @@ def mutate(path: Path, kind: str, operation: Callable[[Any], Any], arguments: An
         errors = validate_document(path, data, kind)
         if errors:
             raise StateError("; ".join(errors))
-        atomic_write_yaml(path, data)
+        with write_context(data) if write_context else nullcontext():
+            atomic_write_yaml(path, data)
         return result
 
     return perform(path, kind, arguments, write)
@@ -599,7 +603,8 @@ def remove_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
     return mutate(arguments.file, "requirements", operation, arguments)
 
 
-def review_requirements(arguments: argparse.Namespace) -> dict[str, Any]:
+def review_requirements(arguments: argparse.Namespace, *,
+                        write_context: Callable[[dict], AbstractContextManager] | None = None) -> dict[str, Any]:
     try:
         results = json.loads(arguments.results)
     except json.JSONDecodeError as exc:
@@ -619,12 +624,12 @@ def review_requirements(arguments: argparse.Namespace) -> dict[str, Any]:
             raise RevisionMismatch("会话要求已变更或会话不匹配，请重新加载并复核")
         data["response_review"] = {
             "reviewed_at": utc_now(),
-            "results": sorted(results, key=lambda item: item.get("requirement_id", "") if isinstance(item, dict) else ""),
+            "results": sorted(results, key=lambda item: str(item.get("requirement_id", "")) if isinstance(item, dict) else ""),
         }
         normalize_development_requirements(data)
         return {"reviewed": len(results), "revision": requirements_revision(data)}
 
-    return mutate(arguments.file, "requirements", operation, arguments)
+    return mutate(arguments.file, "requirements", operation, arguments, write_context=write_context)
 
 
 def add_todo(arguments: argparse.Namespace) -> dict[str, Any]:

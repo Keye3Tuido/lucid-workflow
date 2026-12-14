@@ -8,4 +8,5 @@ layers: [adapters, frameworks, unclassified]
 components:
   - { name: lucid-workflow-scripts, layer: adapters, path: lucid-workflow/scripts }
   - { name: lucid-workflow-scripts-coordination, layer: frameworks, path: lucid-workflow/scripts/coordination }
-ignore: [benchmarks/**, tests/**]
+ignore: [benchmarks/**]
+tests: [tests/**]

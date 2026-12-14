@@ -97,11 +97,15 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 - 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并执行相同检查。验收须提供明确的任务范围和用户依据。
 - 验收任务时，服务同时核对同一项目各会话中仍关联该任务的任务级要求。这些要求须在所属会话复核为 `met`，编号引用也须明确。更改要求后须重新复核。检查只返回被阻止的任务编号，要求正文仍按会话隔离。服务按项目登记会话归属，验收只读取该项目的要求文件。该项目已登记的要求文件缺失或损坏时，须恢复文件后再验收。旧会话在启动时登记。如果旧文件连会话 ID 或项目根目录都无法确认，服务暂停验收，直到文件恢复到可确认归属的状态。
 - 普通状态检查可以省略交付参数，此时 `requirements_passed` 为 `null`。请求由检查点验收任务时必须一并提交有效复核。验收和清理在同一个任务事务中执行。清理失败会回滚任务状态和验收事件，故障解除后可重试。
+- 收到 `review_invalid` 时按提示补齐本会话的要求复核。收到 `project_mismatch` 时核对会话和项目根目录。批量验收会同时报告范围错误（`acceptance_invalid`）和关联复核或引用阻塞（`task_requirements_blocked`）。按编号在所属会话核对证据和引用，条件改变后批量重试。不要逐项试写、原样重试或用其他会话的复核替代原记录。
+- 验收预检使用当前请求的复核结果和其他会话已保存的记录。范围、关联要求或清理检查失败时保留原复核。明确提交 `unmet` 时保存本轮复核并停止验收。
+- 验收期间，服务在会话目录临时保存 `acceptance.pending.json`，任务事务同时登记操作编号。提交失败时按原内容还原复核。服务重启或写入前按编号恢复，不重复执行验收和清理。
+- 成功结果中的 `warning` 若含 `audit_pending`，验收已完成，请保留返回的清理清单，不要重试验收。使用 `workflow.bootstrap` 恢复审计。若出现 `recovery_pending`，请检查该会话的恢复记录、审计日志与文件权限，保留原件。
 
 ### 任务认领与暂停
 
 - 已知任务 ID 时用 `tasks.claim`。从队列取候选时用 `tasks.claim_next`。同一项目中，每个执行者在每个会话最多持有一项有效认领。无法认领时返回空 `task_id` 和 `reason`。常见原因是 `executor_busy`、`not_found`、`already_claimed`、`blocked`、`dependency_pending`、`write_scope_busy`、`no_eligible_tasks`。
-- 默认认领有效期为 120 秒。长操作期间要在过期前调用 `tasks.heartbeat` 续期。续期和完成均要求认领所用的 `agent` 和 `session_id`。收到 `lease_lost` 时先调用 `tasks.claim`，认领成功后再提交。相同非空 `write_scope` 互斥。
+- 默认认领有效期为 300 秒。长操作建议每 120 秒调用 `tasks.heartbeat` 续期。续期和完成均要求认领所用的 `agent` 和 `session_id`。收到 `lease_lost` 时先调用 `tasks.claim`，认领成功后再提交。相同非空 `write_scope` 互斥。
 - 等待用户或外部结果前调用 `tasks.release(project, agent, task_id, session_id, reason)`。任务返回带阻塞原因的 `todo` 并释放认领。条件满足后，用 `tasks.set_blocked` 清除原因，再按 ID 认领。依赖完成前任务继续等待。
 
 ### 分页与保留

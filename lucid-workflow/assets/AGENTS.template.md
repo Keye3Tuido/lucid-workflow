@@ -1,4 +1,4 @@
-<!-- agent-workflow:start -->
+<!-- lucid-workflow:start -->
 # Lucid Workflow
 
 用户指令和宿主规则优先。共享目录在 macOS／Linux 为 `$HOME/.agents/skills/lucid-workflow`，Windows 为 `%USERPROFILE%\.agents\skills\lucid-workflow`。以下参考路径均相对共享目录。按需查阅 `SKILL.md`，提交前必须读 `references/workflow.md` 的「提交前核对」。
@@ -21,4 +21,4 @@
 
 - 已接入森林的项目在本轮首次项目写入前和完成后各校验一次。只读工作按需定位。校验异常先汇报，明确可修的随即修复并复查。森林命令与异常处理见 `references/workflow.md`。
 - 写状态走现有入口，锁内校验与原子替换，保留审计。编辑 YAML 前读 `references/yaml-schemas.md`，写 `info.yml` 前读 `references/content-guidance.md`。按 `references/workflow.md` 管理忽略规则。不用 Git Hook，不擅自暂存或提交。
-<!-- agent-workflow:end -->
+<!-- lucid-workflow:end -->

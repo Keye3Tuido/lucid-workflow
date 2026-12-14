@@ -91,6 +91,8 @@ python3 /absolute/unpacked/lucid-workflow/scripts/install_links.py \
 
 ### Lucid Workflow 源仓库自身
 
+安装器用 `<!-- lucid-workflow:start -->` 和 `<!-- lucid-workflow:end -->` 标记指导块。标记须独占一行，行内示例和围栏代码块中的标记不参与替换。更新时会原位替换旧的 `agent-workflow` 标记，保留块外内容并备份原文件。标记残缺、重复或混用时停止写入该文件。
+
 源仓库只保存产品、测试、项目说明和发布资产：`lucid-workflow/`、`tests/`、`README.md`、`LICENSE` 和 `dist/`。权威指导模板是 `lucid-workflow/assets/AGENTS.template.md`，仓库内任何位置都不得保留会自动加载的 `AGENTS.md`。
 
 源仓库自身不创建或提交 `.todos.yml`、`.agent-workflow-audit.jsonl`、`.doc-forest.yml`、`.doc-forest/` 或任何目录的 `AGENTS.md`，不得对本仓库运行工作流初始化或状态写入。检查和协同测试使用临时项目夹具，不对源仓库生成这些文件。

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -19,29 +20,57 @@ HOSTS = {
     "kiro": (".kiro/skills", ".kiro/steering/AGENTS.md"),
     "deepseek": (".deepseek/skills", ".deepseek/instructions.md"),
 }
-START = "<!-- agent-workflow:start -->"
-END = "<!-- agent-workflow:end -->"
+START = "<!-- lucid-workflow:start -->"
+END = "<!-- lucid-workflow:end -->"
+LEGACY = ("<!-- agent-workflow:start -->", "<!-- agent-workflow:end -->")
+
+
+def guidance_span(text: str, target: Path) -> tuple[int, int] | None:
+    markers = []
+    fence = ""
+    offset = 1 if text.startswith("\ufeff") else 0
+    for line in text[offset:].splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        match = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", body)
+        if fence:
+            if match and match[1].startswith(fence) and not match[2].strip():
+                fence = ""
+        elif match and (match[1][0] == "~" or "`" not in match[2]):
+            fence = match[1]
+        elif not body.startswith(("    ", "\t")):
+            token = body.strip(" \t")
+            if token in (START, END, *LEGACY):
+                start = offset + body.index(token)
+                markers.append((token, start, start + len(token)))
+            elif token.startswith((START, END, *LEGACY)):
+                raise ValueError(f"指导标记应独占一行: {target}")
+        offset += len(line)
+    if not markers:
+        if fence:
+            raise ValueError(f"代码块未闭合，无法追加指导: {target}")
+        return None
+    if tuple(row[0] for row in markers) not in ((START, END), LEGACY):
+        raise ValueError(f"现有指导标记不完整或重复: {target}")
+    return markers[0][1], markers[1][2]
 
 
 def merge_guidance(template: Path, target: Path) -> str:
     existed = target.exists()
     incoming = template.read_text(encoding="utf-8").strip()
-    if START not in incoming or END not in incoming:
-        raise ValueError("指导模板缺少 agent-workflow 标记")
+    if (not incoming.startswith(START) or not incoming.endswith(END)
+            or incoming.count(START) != 1 or incoming.count(END) != 1
+            or any(marker in incoming for marker in LEGACY)):
+        raise ValueError("指导模板必须包含一对 lucid-workflow 标记")
     if not target.exists():
         result = incoming + "\n"
     else:
-        current = target.read_text(encoding="utf-8")
-        starts = current.count(START)
-        ends = current.count(END)
-        if starts != ends or starts > 1:
-            raise ValueError(f"现有指导标记不完整或重复: {target}")
-        if starts == 1:
-            start = current.index(START)
-            end = current.index(END, start) + len(END)
+        current = target.read_bytes().decode("utf-8")
+        span = guidance_span(current, target)
+        if span:
+            start, end = span
             result = current[:start] + incoming + current[end:]
         else:
-            result = current.rstrip() + "\n\n" + incoming + "\n"
+            result = current + "\n\n" + incoming + "\n"
     if existed and current == result:
         return "guidance-unchanged"
     if target.exists():

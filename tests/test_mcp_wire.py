@@ -10,6 +10,7 @@ from argparse import Namespace
 from contextlib import AsyncExitStack
 from functools import wraps
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "lucid-workflow" / "scripts"
@@ -18,6 +19,8 @@ sys.path.insert(0, str(SCRIPTS))
 try:
     import uvicorn
     from mcp import Client
+    import state_audit
+    from coordination.core import Coordinator
     from coordination.mcp_server import create_server
     from state_files import initialize_requirements, upsert_requirement
 except ImportError:
@@ -742,6 +745,11 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         accept = {"project": self.project, "task_ids": [task_id], "evidence": "approved"}
         self.assertTrue((await self.call(0, "tasks.accept", accept)).is_error)
         check = {**accept, **scope, "revision": rev}
+        for tool, extra in (("tasks.accept", accept), ("workflow.checkpoint", {})):
+            response = await self.call(0, tool, {
+                **scope, "project": self.project, **extra, "revision": rev, "requirement_results": [],
+            })
+            self.assert_tool_error(response, "review_invalid", item_id)
         unmet = {"requirement_id": item_id, "status": "unmet", "reason": "mismatch", "evidence": "tested"}
         self.assertTrue((await self.call(0, "tasks.accept", {**check, "requirement_results": [unmet]})).is_error)
         self.assertEqual(self.data(await self.call(0, "tasks.clean_accepted", {"project": self.project}))["removed"], [])
@@ -824,6 +832,39 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(binding["relocated_ids"][str(alias)]["Q-001"], "Q-002")
 
     @with_clients
+    async def test_batch_reports_all_blockers_without_disclosing_other_sessions(self):
+        root = self.base / "batch"
+        root.mkdir()
+        self.project = str(root)
+        ready, first, second = [await self.add_task(str(i)) for i in range(3)]
+        for task in (ready, first, second):
+            self.assertEqual(await self.claim(0), task)
+            await self.complete(0, task)
+        for index, task in enumerate((first, second)):
+            self.data(await self.call(index, "requirements.upsert", {
+                "project_root": self.project, "session_id": f"private-{index}",
+                "text": "private requirement", "task_ids": [task],
+            }))
+        scope = {"session_id": "target", "project_root": self.project}
+        revision = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        invalid = await self.call(0, "tasks.accept", {
+            **scope, "project": self.project, "task_ids": [ready, ready, "TASK-999"],
+            "revision": revision, "requirement_results": [], "evidence": "approved",
+        })
+        self.assert_tool_error(invalid, "acceptance_invalid", f"{ready}, TASK-999")
+        for tool, key in (("tasks.accept", "evidence"), ("workflow.checkpoint", "user_evidence")):
+            response = await self.call(0, tool, {
+                **scope, "project": self.project, "task_ids": [ready, second, first],
+                "revision": revision, "requirement_results": [], key: "approved",
+            })
+            self.assert_tool_error(response, "task_requirements_blocked", f"{first}, {second}")
+            message = response.content[0].text
+            self.assertNotIn("private", message)
+            self.assertNotIn(ready, message)
+            tasks = self.data(await self.call(0, "tasks.list", {"project": self.project}))["tasks"]
+            self.assertEqual([task["status"] for task in tasks], ["done"] * 3)
+
+    @with_clients
     async def test_acceptance_respects_task_requirements_in_their_own_session(self):
         root = self.base / "canonical"
         root.mkdir()
@@ -894,6 +935,59 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         return self.database.parent / "sessions" / key / "requirements.yml"
 
     @with_clients
+    async def test_failed_batch_preserves_review_and_reports_mixed_errors(self):
+        delivery = await self.prepare_delivery()
+        delivery.pop("user_evidence")
+        scope = {"session_id": "session-a", "project_root": self.project}
+        other = await self.add_task("previously reviewed")
+        self.assertEqual(await self.claim(0), other)
+        await self.complete(0, other)
+        req = self.data(await self.call(0, "requirements.upsert", {
+            **scope, "text": "previous check", "task_ids": [other],
+        }))["result"]["id"]
+        revision = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        original = {"requirement_id": req, "status": "met", "evidence": "verified"}
+        self.data(await self.call(0, "requirements.review", {
+            **scope, "revision": revision, "results": [original],
+        }))
+        path = self.requirements_file("session-a")
+        before = path.read_bytes()
+        delivery.update(revision=revision, requirement_results=[{**original, "status": "not_applicable"}])
+        task = delivery["task_ids"][0]
+        for blocked in (False, True):
+            if blocked:
+                self.data(await self.call(1, "requirements.upsert", {
+                    **scope, "session_id": "session-b", "task_ids": [task], "text": "private check",
+                }))
+            for tool, key in (("tasks.accept", "evidence"), ("workflow.checkpoint", "user_evidence")):
+                response = await self.call(0, tool, {
+                    **delivery, key: "approved", "task_ids": [task, "TASK-999"],
+                })
+                self.assert_tool_error(response, "acceptance_invalid", "TASK-999")
+                if blocked:
+                    self.assert_tool_error(response, "task_requirements_blocked", task)
+                    self.assertNotIn("private check", response.content[0].text)
+                    self.assert_tool_error(await self.call(0, tool, {**delivery, key: "approved"}),
+                                           "task_requirements_blocked", task)
+                self.assertEqual(path.read_bytes(), before)
+        tasks = self.data(await self.call(0, "tasks.list", {"project": self.project}))["tasks"]
+        self.assertEqual([row["status"] for row in tasks], ["done", "done"])
+
+    @with_clients
+    async def test_delivery_reports_current_session_errors(self):
+        delivery = await self.prepare_delivery()
+        delivery.pop("user_evidence")
+        other = self.base / "other"
+        other.mkdir()
+        for tool, key in (("tasks.accept", "evidence"), ("workflow.checkpoint", "user_evidence")):
+            self.assert_tool_error(await self.call(0, tool, {
+                **delivery, "project": str(other), "project_root": str(other), key: "approved",
+            }), "project_mismatch", "session_id")
+        self.requirements_file("session-a").unlink()
+        self.assert_tool_error(await self.call(0, "tasks.accept", {**delivery, "evidence": "approved"}),
+                               "session_state_invalid", "恢复")
+
+    @with_clients
     async def test_checkpoint_only_loads_requirements_for_the_current_project(self):
         delivery = await self.prepare_delivery()
         other_root = self.base / "other-project"
@@ -958,14 +1052,86 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.data(await self.call(0, "workflow.checkpoint", delivery))["cleaned"], delivery["task_ids"])
 
     @with_clients
+    async def test_commit_failure_restores_review(self):
+        delivery = await self.prepare_delivery()
+        path = self.requirements_file(delivery["session_id"])
+        before = path.read_bytes()
+        connect = Coordinator._connect
+
+        def deny_commit(coordinator):
+            db = connect(coordinator)
+            db.set_authorizer(lambda op, arg, *_: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT" else sqlite3.SQLITE_OK)
+            return db
+
+        with patch.object(Coordinator, "_connect", deny_commit):
+            result = await self.call(0, "workflow.checkpoint", delivery)
+        self.assertEqual(path.read_bytes(), before)
+        self.assert_tool_error(result, "acceptance_rolled_back", "回滚")
+        self.assertEqual(self.data(await self.call(0, "workflow.checkpoint", delivery))["cleaned"], delivery["task_ids"])
+
+    @with_clients
+    async def test_final_audit_failure_reports_committed_cleanup(self):
+        delivery = await self.prepare_delivery()
+        append = state_audit.append_event
+
+        def fail_end(path, event):
+            if event["event"] == "committed":
+                with path.open("ab") as stream:
+                    stream.write(b'{"event":"committed","text":"\xe6')
+                raise OSError("audit unavailable")
+            append(path, event)
+
+        with patch.object(state_audit, "append_event", fail_end):
+            response = self.data(await self.call(0, "workflow.checkpoint", delivery))
+        self.assertEqual(response["cleaned"], delivery["task_ids"])
+        self.assertIn("audit_pending", response["warning"])
+        self.assertEqual(self.data(await self.call(0, "tasks.list", {"project": self.project}))["tasks"], [])
+        await self.stop_server()
+        await self.start_server()
+        await self.open_clients()
+        log = self.requirements_file(delivery["session_id"]).with_name("requirements-audit.jsonl")
+        entries = [json.loads(line) for line in log.read_text().splitlines()]
+        reviews = [row for row in entries if row["operation"] == "review"]
+        self.assertEqual([row["event"] for row in reviews], ["prepared", "committed"])
+        self.assertEqual(reviews[0]["operation_id"], reviews[1]["operation_id"])
+
+    @with_clients
+    async def test_restart_restores_uncommitted_review_and_isolates_bad_journal(self):
+        delivery = await self.prepare_delivery()
+        path = self.requirements_file(delivery["session_id"])
+        before = path.read_bytes()
+        other = {"session_id": "other", "project_root": self.project}
+        self.data(await self.call(1, "requirements.list", other))
+        await self.stop_server()
+        journal = state_audit.ReviewJournal(path, lambda *_: False)
+        journal.operation = {"operation_id": "crash", "session_id": delivery["session_id"], "operation": "review"}
+        journal.stage("interrupted")
+        path.write_text("interrupted")
+        bad = self.requirements_file("other").with_name("acceptance.pending.json")
+        bad.write_text("{")
+        await self.start_server()
+        await self.open_clients()
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(journal.pending.exists())
+        self.assert_tool_error(await self.call(1, "requirements.list", other), "recovery_pending", "恢复")
+        self.assertTrue(bad.exists())
+        self.data(await self.call(0, "requirements.list_readonly", {
+            "session_id": delivery["session_id"], "project_root": self.project,
+        }))
+
+    @with_clients
     async def test_checkpoint_rolls_back_acceptance_and_can_retry_failed_cleanup(self):
         delivery = await self.prepare_delivery()
+        path = self.requirements_file(delivery["session_id"])
+        before = path.read_bytes()
         with sqlite3.connect(self.database) as connection:
             connection.execute("""
                 CREATE TRIGGER fail_cleanup BEFORE DELETE ON tasks
                 BEGIN SELECT RAISE(ABORT, 'simulated cleanup failure'); END
             """)
         self.assertTrue((await self.call(0, "workflow.checkpoint", delivery)).is_error)
+        self.assertEqual(path.read_bytes(), before)
         tasks = self.data(await self.call(0, "tasks.list", {"project": self.project}))["tasks"]
         self.assertEqual(tasks[0]["status"], "done")
         self.assertIsNone(tasks[0]["acceptance_evidence"])

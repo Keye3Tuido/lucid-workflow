@@ -89,6 +89,70 @@ def metadata(path: Path, kind: str, arguments: Any) -> dict[str, Any]:
     return result
 
 
+class ReviewJournal:
+    """Coordinate one locked review file with the task database's commit receipt."""
+
+    def __init__(self, path: Path, committed: Callable[[str, str], bool]):
+        self.path = path
+        self.pending = path.with_name("acceptance.pending.json")
+        self.committed = committed
+        self.operation: dict[str, Any] = {}
+
+    def stage(self, proposed: str) -> None:
+        record = {
+            "operation": self.operation,
+            "previous": self.path.read_bytes().decode("utf-8"),
+            "digest": hashlib.sha256(proposed.encode("utf-8")).hexdigest(),
+        }
+        atomic_write_text(self.pending, json.dumps(record, ensure_ascii=False))
+
+    def recover(self) -> None:
+        """Called under the file lock. Never replay task changes or overwrite a later edit."""
+        if not self.pending.exists():
+            return
+        record = json.loads(self.pending.read_text(encoding="utf-8"))
+        operation = record["operation"]
+        op_id = operation["operation_id"]
+        if (not isinstance(op_id, str) or not op_id
+                or hashlib.sha256(operation["session_id"].encode("utf-8")).hexdigest() != self.path.parent.name
+                or not isinstance(record["previous"], str) or not isinstance(record["digest"], str)):
+            raise ValueError("恢复记录与会话不匹配")
+        current = self.path.read_bytes()
+        committed = self.committed(self.path.parent.name, op_id)
+        if not committed and current != record["previous"].encode("utf-8"):
+            if hashlib.sha256(current).hexdigest() != record["digest"]:
+                raise ValueError("复核文件已被其他操作更改，无法自动还原")
+            atomic_write_text(self.path, record["previous"])
+        log = audit_path(self.path, "requirements")
+        event = "committed" if committed else "failed"
+        raw = log.read_bytes()
+        if raw and not raw.endswith(b"\n"):
+            # A failed append can end mid-character, or just before the newline.
+            prefix, _, tail = raw.rpartition(b"\n")
+            try:
+                json.loads(tail)
+            except (ValueError, UnicodeError):
+                raw = prefix + b"\n" if prefix else b""
+            else:
+                raw += b"\n"
+            atomic_write_text(log, raw.decode("utf-8"))
+        for line in raw.splitlines():
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict) and row.get("operation_id") == op_id and row.get("event") == event:
+                break
+        else:
+            entry = {**operation, "event": event, "time": utc_now()}
+            if committed:
+                entry["state_sha256"] = record["digest"]
+            else:
+                entry["error"] = "验收事务未提交"
+            append_event(log, entry)
+        self.pending.unlink()
+
+
 def perform(
     path: Path,
     kind: str,
@@ -99,10 +163,17 @@ def perform(
     log_path = audit_path(path, kind)
     with file_lock(path):
         operation = metadata(path, kind, arguments)
+        journal = getattr(arguments, "review_journal", None)
+        if journal:
+            journal.recover()
+            journal.operation = operation
         append_event(log_path, {"event": "prepared", **operation})
         try:
             result = write()
         except BaseException as exc:
+            if journal and journal.pending.exists():
+                journal.recover()
+                raise
             if isinstance(exc, OSError):
                 error = "文件系统操作失败"
             elif isinstance(exc, ValueError):
@@ -121,14 +192,21 @@ def perform(
             except OSError:
                 pass
             raise
-        completed = {
-            "event": "committed",
-            **operation,
-            "time": utc_now(),
-            "state_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        }
-        if isinstance(result, dict) and result.get("id"):
-            completed["target_id"] = result["id"]
-        append_event(log_path, completed)
-        compact_audit(log_path)
+        try:
+            completed = {
+                "event": "committed",
+                **operation,
+                "time": utc_now(),
+                "state_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+            if isinstance(result, dict) and result.get("id"):
+                completed["target_id"] = result["id"]
+            append_event(log_path, completed)
+            compact_audit(log_path)
+            if journal:
+                journal.pending.unlink()
+        except (OSError, UnicodeError):
+            if not journal:
+                raise
+            result["warning"] = "audit_pending: 任务已验收，审计收尾待恢复。请勿重复验收。"
         return result

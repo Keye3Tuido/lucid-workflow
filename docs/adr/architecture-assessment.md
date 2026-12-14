@@ -33,7 +33,7 @@ Status: maintained by cleararch. Sections 1-3 are regenerated from the code on e
 | MET-04 | measure | info | no component has both I and A |
 | MET-05 | auto | pass | no changing component in the zone of pain |
 | MET-06 | auto | pass | no component in the zone of uselessness |
-| MET-07 | measure | info | compared with v1.5.0: 0 components rose by more than 0.1 |
+| MET-07 | measure | info | compared with v1.5.1: 0 components rose by more than 0.1 |
 | CLS-01 | semantic | review | judged per change; see section 4 |
 | CLS-02 | auto | pass | no type switches in inner layers |
 | CLS-03 | semantic | review | judged per change; see section 4 |
@@ -167,7 +167,7 @@ no component has both I and A
 
 ### MET-07
 
-compared with v1.5.0: 0 components rose by more than 0.1
+compared with v1.5.1: 0 components rose by more than 0.1
 
 ```json
 {
@@ -175,7 +175,8 @@ compared with v1.5.0: 0 components rose by more than 0.1
   "saved": [
     "v1.4.12",
     "v1.4.13",
-    "v1.5.0"
+    "v1.5.0",
+    "v1.5.1"
   ]
 }
 ```
@@ -294,6 +295,38 @@ external libraries per layer; inner layers use 0
 
 ```json
 {
+  "?": [
+    "argparse",
+    "asyncio",
+    "base64",
+    "check_doc_forest",
+    "concurrent",
+    "contextlib",
+    "coordination",
+    "forest_architecture",
+    "forest_context",
+    "functools",
+    "hashlib",
+    "install",
+    "io",
+    "json",
+    "logging",
+    "mcp",
+    "os",
+    "pathlib",
+    "session_questions",
+    "shutil",
+    "sqlite3",
+    "state_audit",
+    "state_files",
+    "subprocess",
+    "sys",
+    "tarfile",
+    "tempfile",
+    "time",
+    "types",
+    "unittest"
+  ],
   "adapters": [
     "__future__",
     "argparse",
@@ -347,6 +380,7 @@ external libraries per layer; inner layers use 0
     "re",
     "signal",
     "sqlite3",
+    "state_audit",
     "state_files",
     "subprocess",
     "sys",
@@ -355,8 +389,7 @@ external libraries per layer; inner layers use 0
     "typing",
     "uuid",
     "uvicorn",
-    "venv",
-    "yaml_common"
+    "venv"
   ]
 }
 ```
@@ -432,3 +465,11 @@ decoupling mode: source-level (one deployable)
 - **CMP-04** (2026-12-11, agent): Python、npm 和内嵌 Skill 的版本统一为 1.5.0。
 - **CLS-03** (2026-12-11, agent): 发布沿用现有命令接口。
 - **BND-02** (2026-12-11, agent): 命令与服务边界继续使用现有数据格式。
+- **CMP-01** (2026-12-11, agent): 1.5.1 的工作流分别处理两个仓库的上传。
+- **CLS-01** (2026-12-11, agent): 本次变更位于发布流程和版本清单。
+- **CMP-06** (2026-12-11, agent): 两种安装包继续复用 Skill，工作流下载已经审核的发行附件。
+- **DEP-07** (2026-12-11, agent): 本次发布流程沿用现有工具接口。
+- **TST-02** (2026-12-11, agent): 包内 Skill 对比、更新入口和源码测试覆盖本次发布核验。
+- **CMP-01** (2026-12-14, agent): 保留协调核心、MCP 接口和两组对应测试的现有分工。 Reason: core.py 服务任务执行者并在事务中统一校验状态，mcp_server.py 服务 MCP 调用方并处理诊断。test_mcp_coordinator.py 与 test_mcp_wire.py 分别验证这两类行为，未引入额外职责。
+- **CMP-01** (2026-12-14, agent): 协调核心与接口分工保持不变，验收事务由核心管理，复核和诊断由接口协调。 Reason: core.py 为任务执行者提供事务和租约，mcp_server.py 处理调用方的会话归属及复核，test_mcp_coordinator.py 与 test_mcp_wire.py 分别覆盖这两组行为。
+- **CMP-01** (2026-12-14, agent): 继续按协调事务、服务接口和测试职责分离。 Reason: core.py 负责执行者任务及事务回执，mcp_server.py 面向调用者处理恢复结果；test_mcp_coordinator.py 和 test_mcp_wire.py 分别覆盖协调逻辑与端到端恢复。

@@ -126,8 +126,8 @@ class PackageTests(unittest.TestCase):
         for relative in (".todos.yml", ".agent-workflow-audit.jsonl", ".doc-forest.yml", ".doc-forest"):
             self.assertFalse((ROOT / relative).exists(), f"源仓库不得自我应用工作流: {relative}")
         self.assertIn("文件持久化、维护与清理", (SKILL / "references" / "paths.md").read_text(encoding="utf-8"))
-        self.assertEqual(text.count("<!-- agent-workflow:start -->"), 1)
-        self.assertEqual(text.count("<!-- agent-workflow:end -->"), 1)
+        self.assertEqual(text.count("<!-- lucid-workflow:start -->"), 1)
+        self.assertEqual(text.count("<!-- lucid-workflow:end -->"), 1)
         self.assertLessEqual(len(text.encode("utf-8")), 4000)
         self.assertIn("$HOME/.agents/skills/lucid-workflow", text)
         self.assertIn("%USERPROFILE%\\.agents\\skills\\lucid-workflow", text)

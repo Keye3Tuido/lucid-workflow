@@ -46,6 +46,31 @@ class OneCommandInstallTests(unittest.TestCase):
         self.assertEqual(text.count(END), 1)
         self.assertTrue(list(self.home.glob("AGENTS.md.backup-lucid-*")))
 
+    def test_migrate_legacy_guidance_once_and_reject_ambiguous_markers(self):
+        template = ROOT / "lucid-workflow" / "assets" / "AGENTS.template.md"
+        target = self.home / "AGENTS.md"
+        old = "<!-- agent-workflow:start -->\nold\n<!-- agent-workflow:end -->"
+        target.write_bytes(f"\ufeff{old}\r\nafter".encode())
+        self.assertEqual(merge_guidance(template, target), "guidance-merged")
+        self.assertEqual(target.read_bytes(), "\ufeff".encode() + template.read_bytes().strip() + b"\r\nafter")
+        self.assertEqual(merge_guidance(template, target), "guidance-unchanged")
+        for invalid in (old + START + END, old + old, END + START, "<!-- agent-workflow:start -->" + END):
+            target.write_bytes(invalid.encode())
+            with self.assertRaises(ValueError):
+                merge_guidance(template, target)
+            self.assertEqual(target.read_bytes(), invalid.encode())
+
+    def test_guidance_examples_are_not_managed_blocks(self):
+        template = ROOT / "lucid-workflow" / "assets" / "AGENTS.template.md"
+        target = self.home / "AGENTS.md"
+        examples = (f"example `{START}`\nkeep\nend `{END}`\n"
+                    f"~~~~md\n{START}\nkeep\n{END}\n~~~~\n"
+                    f"````md\n```\n{START}\nkeep\n{END}\n````\n")
+        target.write_text(examples)
+        self.assertEqual(merge_guidance(template, target), "guidance-merged")
+        self.assertTrue(target.read_text().startswith(examples))
+        self.assertEqual(merge_guidance(template, target), "guidance-unchanged")
+
     def test_one_command_install_creates_shared_link_and_guidance(self):
         completed = self.run_installer("--host", "claude-code")
         self.assertEqual(completed.returncode, 0, completed.stderr)

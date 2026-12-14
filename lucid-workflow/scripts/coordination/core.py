@@ -22,7 +22,7 @@ class LeaseLost(CoordinationError):
 
 PAGE_SIZE = 50
 EVENT_LIMIT = 1000
-LEASE_SECONDS = 120
+LEASE_SECONDS = 300
 
 
 def page_limit(limit: int) -> int:
@@ -114,6 +114,10 @@ class Coordinator:
                 CREATE TABLE IF NOT EXISTS requirement_sessions (
                     session_key TEXT PRIMARY KEY,
                     project TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS review_commits (
+                    session_key TEXT PRIMARY KEY,
+                    operation_id TEXT NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS requirement_sessions_project ON requirement_sessions(project);
                 CREATE INDEX IF NOT EXISTS events_project_sequence ON events(project, sequence);
@@ -568,21 +572,50 @@ class Coordinator:
                 task_id=task_id,
             )
 
+    def review_committed(self, key: str, operation_id: str) -> bool:
+        return bool(self._read("SELECT 1 FROM review_commits WHERE session_key=? AND operation_id=?",
+                               (key, operation_id)))
+
     def accept(
         self, project: str, task_ids: list[str], evidence: str, *, cleanup: bool = False,
     ) -> list[str]:
+        with self.acceptance(project, task_ids, evidence, cleanup=cleanup) as removed:
+            return removed
+
+    @contextmanager
+    def acceptance(
+        self, project: str, task_ids: list[str], evidence: str, *, cleanup: bool = False,
+        blocked: set[str] | None = None,
+        receipt: tuple[str, str] | None = None,
+    ) -> Iterator[list[str]]:
+        """Keep task changes uncommitted until the caller persists the validated review."""
         if not evidence.strip() or not task_ids:
             raise CoordinationError("explicit evidence and task scope are required")
         with self._write() as connection:
             project = self._project(connection, project, *task_ids)
+            invalid = []
+            seen = set()
             for task_id in task_ids:
                 task = connection.execute(
                     "SELECT status FROM tasks WHERE project = ? AND id = ?",
                     (project, task_id),
                 ).fetchone()
-                if not task or task["status"] != "done":
-                    raise CoordinationError("only included done tasks can be accepted")
-                now_text = utc_now()
+                if not task or task["status"] != "done" or task_id in seen:
+                    invalid.append(task_id)
+                seen.add(task_id)
+            problems = []
+            if invalid:
+                problems.append("acceptance_invalid: 仅可验收未重复的 done 任务，请用 tasks.list 核对：" + ", ".join(invalid))
+            if blocked:
+                problems.append(
+                    "task_requirements_blocked: 以下任务的关联要求未通过复核或引用有冲突："
+                    + ", ".join(sorted(blocked))
+                    + "。请在所属会话核对引用和证据，复核通过后批量验收。不要逐项试写或原样重试。"
+                )
+            if problems:
+                raise CoordinationError("\n".join(problems))
+            now_text = utc_now()
+            for task_id in task_ids:
                 connection.execute(
                     """
                     UPDATE tasks SET status = 'accepted', acceptance_evidence = ?,
@@ -592,7 +625,9 @@ class Coordinator:
                     (evidence, now_text, now_text, project, task_id),
                 )
                 self._event(connection, project, "accepted", task_id=task_id)
-            return self._clean_accepted(connection, project) if cleanup else []
+            if receipt:
+                connection.execute("INSERT OR REPLACE INTO review_commits VALUES (?, ?)", receipt)
+            yield self._clean_accepted(connection, project) if cleanup else []
 
     def clean_accepted(self, project: str) -> list[str]:
         with self._write() as connection:

@@ -39,6 +39,19 @@ class CoordinationExperiments(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
+    def test_default_lease_survives_long_checks_and_still_expires(self):
+        self.coordinator = Coordinator(self.database, clock=self.clock)
+        task = self.add_task("long build")
+        self.assertEqual(self.claim(0), task)
+        self.clock.advance(237)
+        self.coordinator.heartbeat(self.project, "A", task, "session-a")
+        self.clock.advance(299)
+        self.assertIsNone(self.claim(1))
+        self.clock.advance(2)
+        self.assertEqual(self.claim(1), task)
+        with self.assertRaises(LeaseLost):
+            self.complete(0, task)
+
     def task(self, task_id):
         return next(item for item in self.coordinator.tasks(self.project) if item["id"] == task_id)
 

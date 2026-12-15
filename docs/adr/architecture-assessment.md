@@ -22,7 +22,7 @@ Status: maintained by cleararch. Sections 1-3 are regenerated from the code on e
 | DEP-10 | auto | pass | no framework base classes or annotations inside |
 | DEP-11 | semantic | review | judged per change; see section 4 |
 | CMP-01 | semantic | review | judged per change; see section 4 |
-| CMP-02 | measure | info | 0 of 119 frequently co-changing file pairs cross component boundaries |
+| CMP-02 | measure | info | 1 of 139 frequently co-changing file pairs cross component boundaries |
 | CMP-03 | measure | info | no interface has 8 or more methods |
 | CMP-04 | measure | warn | release metadata: package.json, pyproject.toml |
 | CMP-05 | measure | info | 2 components; toward CCP (split by change) |
@@ -33,7 +33,7 @@ Status: maintained by cleararch. Sections 1-3 are regenerated from the code on e
 | MET-04 | measure | info | no component has both I and A |
 | MET-05 | auto | pass | no changing component in the zone of pain |
 | MET-06 | auto | pass | no component in the zone of uselessness |
-| MET-07 | measure | info | compared with v1.5.1: 0 components rose by more than 0.1 |
+| MET-07 | measure | info | compared with v1.5.2: 0 components rose by more than 0.1 |
 | CLS-01 | semantic | review | judged per change; see section 4 |
 | CLS-02 | auto | pass | no type switches in inner layers |
 | CLS-03 | semantic | review | judged per change; see section 4 |
@@ -90,16 +90,17 @@ inner layers depend on abstractions or entities
 
 ### CMP-02
 
-0 of 119 frequently co-changing file pairs cross component boundaries
+1 of 139 frequently co-changing file pairs cross component boundaries
 
 ```json
 {
-  "co_changing_pairs": 119,
-  "pairs_across_components": 0,
-  "pairs_within_components": 119,
+  "co_changing_pairs": 139,
+  "pairs_across_components": 1,
+  "pairs_within_components": 138,
   "window_days": 90
 }
 ```
+- lucid-workflow/scripts/coordination/mcp_server.py + lucid-workflow/scripts/state_files.py: 3 commits together (60%)
 
 ### CMP-03
 
@@ -135,9 +136,9 @@ release metadata: package.json, pyproject.toml
 
 ```json
 {
-  "co_changes": 119,
+  "co_changes": 139,
   "components": 2,
-  "cross_component_co_changes": 22,
+  "cross_component_co_changes": 28,
   "files_per_component": {
     "lucid-workflow-scripts": 13,
     "lucid-workflow-scripts-coordination": 6
@@ -167,7 +168,7 @@ no component has both I and A
 
 ### MET-07
 
-compared with v1.5.1: 0 components rose by more than 0.1
+compared with v1.5.2: 0 components rose by more than 0.1
 
 ```json
 {
@@ -176,7 +177,8 @@ compared with v1.5.1: 0 components rose by more than 0.1
     "v1.4.12",
     "v1.4.13",
     "v1.5.0",
-    "v1.5.1"
+    "v1.5.1",
+    "v1.5.2"
   ]
 }
 ```
@@ -401,8 +403,8 @@ change rate per component (boundaries belong between different rates)
 ```json
 {
   "commits_per_component": {
-    "lucid-workflow-scripts": 6,
-    "lucid-workflow-scripts-coordination": 6
+    "lucid-workflow-scripts": 7,
+    "lucid-workflow-scripts-coordination": 7
   },
   "window_days": 90
 }

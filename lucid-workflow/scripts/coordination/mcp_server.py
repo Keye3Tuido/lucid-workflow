@@ -461,6 +461,7 @@ def create_server(
         dependencies: list[str] | None = None,
         write_scope: str = "",
     ) -> TaskCreated:
+        """Add a task with acceptance criteria, optional dependencies and write scope."""
         task_id = coordinator.add_task(project, title, acceptance_criteria, dependencies, write_scope)
         return {"task_id": task_id}
 
@@ -476,6 +477,7 @@ def create_server(
 
     @server.tool(name="tasks.heartbeat", structured_output=True)
     def heartbeat(project: str, agent: str, task_id: str, session_id: str) -> OperationResult:
+        """Renew the lease on a task claimed by this agent and session."""
         with lease_errors():
             coordinator.heartbeat(project, agent, task_id, session_id)
         return {"ok": True}
@@ -484,6 +486,7 @@ def create_server(
     def complete(
         project: str, agent: str, task_id: str, verification: str, session_id: str,
     ) -> OperationResult:
+        """Mark a claimed task done and record its verification evidence."""
         with lease_errors():
             coordinator.complete(project, agent, task_id, verification, session_id)
         return {"ok": True}
@@ -497,6 +500,7 @@ def create_server(
 
     @server.tool(name="tasks.set_blocked", structured_output=True)
     def set_blocked(project: str, task_id: str, reason: str | None = None) -> OperationResult:
+        """Mark a todo or working task blocked, or clear the block when no reason is given."""
         coordinator.set_blocked(project, task_id, reason)
         return {"ok": True}
 
@@ -505,6 +509,7 @@ def create_server(
         project: str, task_ids: list[str], evidence: str, session_id: str, project_root: str,
         revision: str, requirement_results: list[dict[str, Any]],
     ) -> OperationResult:
+        """Accept done tasks with evidence, revision and requirement results."""
         if not task_ids or not evidence.strip():
             raise ToolError("acceptance_invalid: 验收需要明确的任务范围和用户依据")
         passed, _, warnings = delivery_review(
@@ -516,10 +521,12 @@ def create_server(
 
     @server.tool(name="tasks.clean_accepted", structured_output=True)
     def clean_accepted(project: str) -> RemovedResult:
+        """Delete accepted tasks and their dependency links, recording one cleanup event."""
         return {"removed": coordinator.clean_accepted(project)}
 
     @server.tool(name="tasks.list", annotations=READ_ONLY, structured_output=True)
     def list_tasks(project: str, after: str = "", limit: int = PAGE_SIZE, active: bool = False) -> TasksResult:
+        """List tasks for a project, paged, optionally only active ones."""
         tasks = coordinator.tasks(project, limit=page_limit(limit) + 1, after=after, active=active)
         return {"tasks": tasks[:limit], "next_after": next_page(tasks, limit)}
 
@@ -557,16 +564,19 @@ def create_server(
     def list_questions(
         project: str, session_id: str, after: str = "", limit: int = PAGE_SIZE, pending: bool = False,
     ) -> QuestionsResult:
+        """List this session's questions for a project, paged, optionally only pending ones."""
         questions = coordinator.questions(project, session_id, after=after, limit=page_limit(limit) + 1, pending=pending)
         return {"questions": questions[:limit], "next_after": next_page(questions, limit)}
 
     @server.tool(name="events.list", annotations=READ_ONLY, structured_output=True)
     def list_events(project: str, after: int = 0, limit: int = PAGE_SIZE) -> EventsResult:
+        """List workflow events for a project after a cursor, paged."""
         events = coordinator.events(project, after=after, limit=page_limit(limit) + 1)
         return {"events": events[:limit], "next_after": next_page(events, limit, "sequence")}
 
     @server.tool(name="workflow.status", annotations=READ_ONLY, structured_output=True)
     def status(project: str, session_id: str = "", task_after: str = "") -> StatusResult:
+        """Show workflow status for a project and optional session."""
         tasks = list_tasks(project, after=task_after)
         return {
             "project": coordinator.project_key(project),
@@ -753,6 +763,7 @@ def create_server(
 
     @server.tool(name="requirements.remove", structured_output=True)
     def remove(session_id: str, project_root: str, requirement_id: str) -> MutationResult:
+        """Remove a requirement from the project by its ID."""
         path, root, _ = read_requirements(session_id, project_root)
         with file_lock(project_binding_lock):
             result = remove_requirement(Namespace(
@@ -805,6 +816,7 @@ def create_server(
 
     @server.tool(name="requirements.review", structured_output=True)
     def review(session_id: str, project_root: str, results: list[dict[str, Any]], revision: str) -> MutationResult:
+        """Record review results for requirements at a given revision."""
         with file_lock(project_binding_lock):
             return {"result": review_current_requirements(session_id, project_root, results, revision)}
 
@@ -847,6 +859,7 @@ def create_server(
 
     @server.tool(name="forest.validate", annotations=READ_ONLY, structured_output=True)
     def validate(project_root: str, paths: list[str] | None = None) -> ReportResult:
+        """Validate the document forest, optionally limited to given paths."""
         with forest_config_errors():
             return {"report": check_forest(project_path(project_root), paths or [])}
 

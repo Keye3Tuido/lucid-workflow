@@ -193,6 +193,12 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         )
 
     @with_clients
+    async def test_every_tool_has_a_description(self):
+        # Some API gateways reject the whole request when any tool description is empty.
+        tools = (await self.clients[0].list_tools()).tools
+        self.assertEqual([tool.name for tool in tools if not (tool.description or "").strip()], [])
+
+    @with_clients
     async def test_read_only_session_calls_never_create_or_register_requirements(self):
         project_root = (self.base / "project").resolve()
         project_root.mkdir()

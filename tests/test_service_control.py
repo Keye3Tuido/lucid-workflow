@@ -2,17 +2,40 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "lucid-workflow" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+from coordination import service_control
+
 try:
     from mcp import Client
-    from coordination import service_control
 except ImportError:
     Client = None
-    service_control = None
+
+
+class ServiceLaunchTests(unittest.TestCase):
+    def test_windows_launch_uses_no_window_and_new_process_group(self):
+        windows_os = SimpleNamespace(name="nt", environ={}, pathsep=";")
+        create_no_window = 0x08000000
+        new_process_group = 0x00000200
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            service_control, "os", windows_os
+        ), mock.patch.multiple(
+            service_control.subprocess,
+            CREATE_NO_WINDOW=create_no_window,
+            CREATE_NEW_PROCESS_GROUP=new_process_group,
+            DETACHED_PROCESS=0x00000008,
+            Popen=mock.DEFAULT,
+            create=True,
+        ) as subprocess_mocks, mock.patch.dict(service_control._CHILDREN):
+            service_control.launch(Path(directory))
+
+        launch_options = subprocess_mocks["Popen"].call_args.kwargs
+        self.assertEqual(launch_options["creationflags"], create_no_window | new_process_group)
 
 
 @unittest.skipUnless(Client is not None, "需要安装 mcp==2.3.0")
@@ -22,8 +45,6 @@ class ServiceControlExperiments(unittest.TestCase):
         self.state = Path(self.temporary.name) / "state"
 
     def tearDown(self):
-        if service_control is None:
-            return
         try:
             if service_control.status(self.state)["running"]:
                 service_control.stop(self.state)

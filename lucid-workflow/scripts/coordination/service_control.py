@@ -61,7 +61,7 @@ def launch(state_directory: Path) -> subprocess.Popen:
     environment["PYTHONPATH"] = str(SCRIPTS) + (os.pathsep + existing if existing else "")
     options: dict[str, Any] = {}
     if os.name == "nt":
-        options["creationflags"] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
     with (state_directory / "startup.log").open("wb", buffering=0) as log:

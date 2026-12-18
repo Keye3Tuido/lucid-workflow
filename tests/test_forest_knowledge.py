@@ -40,6 +40,31 @@ class KnowledgeTests(unittest.TestCase):
     def locate(self, task, **options):
         return find_context(self.root, task, use_cache=False, **options)
 
+    def test_knowledge_points_to_source_before_limit_even_after_delivery(self):
+        (self.root / "test_examples.py").write_text("min_cases = 1\n")
+        self.add("归档数量", "必须为正数", related_paths=["order.py", "missing.py"])
+        self.add("版本校验", "完全匹配", related_paths=["order.py"])
+        for cached in (True, False):
+            history = knowledge.DeliveryHistory()
+            for count in (2, 0):
+                report = find_context(self.root, "归档数量 min_cases 版本校验", use_cache=cached,
+                                      max_results=1, knowledge_history=history)
+                self.assertEqual(len(report.get("knowledge", [])), count)
+                self.assertEqual(report["locations"][0]["path"], "order.py")
+                self.assertIn("knowledge", report["locations"][0]["reasons"])
+                self.assertEqual(report["scan"]["candidate_count"], 2)
+        self.assertEqual(self.locate("归档数量", knowledge_limit=0)["locations"], [])
+        self.assertEqual(self.locate("归档数量", anchors=["test_examples.py"])["locations"][0]["path"],
+                         "test_examples.py")
+
+    def test_knowledge_links_respect_forest_scope_and_do_not_expand_directories(self):
+        (self.root / ".cache").mkdir()
+        (self.root / ".cache/secret.py").write_text("secret")
+        (self.root / ".knowledge/helper.py").write_text("pass")
+        self.add("回滚步骤", "停止任务", related_paths=[".cache/secret.py", ".knowledge"])
+        self.assertEqual(self.locate("回滚步骤")["locations"], [])
+        self.assertEqual(self.locate("无关需求")["locations"], [])
+
     def test_lazy_nested_tree_and_mirror_isolation(self):
         before = self.locate("restore_order")
         self.assertNotIn("knowledge", before)
@@ -49,7 +74,10 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual((self.root / result["path"]).parent, self.base / "payment/order/recovery")
         self.assertTrue(check_forest(self.root)["valid"], check_forest(self.root))
         after = self.locate("restore_order")
-        self.assertEqual(after.pop("knowledge")[0]["id"], result["id"])
+        hit = after.pop("knowledge")[0]
+        self.assertEqual(hit["id"], result["id"])
+        self.assertEqual(hit["match"], "path")
+        self.assertFalse(hit["truncated"])
         self.assertEqual(before, after)
         self.assertNotIn("knowledge", self.locate("修复登录超时"))
         self.assertNotIn("knowledge", self.locate("仅修改拼写", anchors=["order.py"]))
@@ -138,6 +166,8 @@ class KnowledgeTests(unittest.TestCase):
         item = self.add("旧协议", text, related_paths=["src/pay/order.py", "src/pay/ios/test.py"])
         self.assertEqual(item["path"], ".doc-forest/.doc-forest/src/pay/scenarios.md")
         hit = self.locate("支付中断恢复")["knowledge"][0]
+        self.assertTrue(hit["truncated"])
+        self.assertEqual(hit["match"], "terms")
         self.assertIn("必须验证流水", hit["content"])
         self.assertLessEqual(len(hit["content"]), 320)
         self.assertEqual(knowledge.read(self.root, item["id"])["content"], text)

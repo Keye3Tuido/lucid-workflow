@@ -198,7 +198,7 @@ class ContextFinder:
             return ""
         self.total_bytes += size
         self.source_reads += 1
-        return text
+        return text.casefold()
 
     def text_matches(self, content: str) -> tuple[dict[str, int], list[dict[str, Any]]]:
         if not content:
@@ -206,13 +206,17 @@ class ContextFinder:
         self.content_files += 1
         counts: dict[str, int] = defaultdict(int)
         lines = []
+        present = [word for word in self.keywords if word in content]
+        if not present:
+            return {}, []
         for number, line in enumerate(content.splitlines(), 1):
-            folded = line.casefold()
-            matched = [keyword for keyword in self.keywords if keyword in folded]
+            matched = [keyword for keyword in present if keyword in line]
             for keyword in matched:
                 counts[keyword] += 1
             if matched and len(lines) < 5:
                 lines.append({"line": number, "keywords": matched})
+            if matched and len(lines) == 5 and all(counts[word] >= 3 for word in present):
+                break
         return counts, lines
 
     def evaluate(self, record: dict[str, Any]) -> dict[str, Any] | None:
@@ -334,9 +338,25 @@ class ContextFinder:
         ambiguous = len(ordered) > 1 and scores[ordered[1]] >= scores[top] * 0.9
         return (None, True) if ambiguous else (top, False)
 
+    def promote_sources(self, candidates: list[dict[str, Any]], all_files: list[tuple[str, Path, str]],
+                        hints: set[str]) -> None:
+        # Intersect with enumerated files. Never open a path supplied by a note.
+        eligible = {path for path, _, _ in all_files if path in hints and not self.is_test(path)}
+        if not eligible:
+            return
+        for item in candidates:
+            if item["path"] in eligible:
+                eligible.remove(item["path"])
+                item["score"] += 120
+                item["reasons"].append("knowledge")
+        for path in eligible:
+            candidates.append({"path": path, "role": "source", "score": 120,
+                               "matches": [], "lines": [], "reasons": ["knowledge"]})
+        candidates.sort(key=lambda item: (-item["score"], item["path"]))
+
     def run(self) -> dict[str, Any]:
         if not self.expected:
-            self.refresh_sources()
+            self.checker.enumerate_expected()
         all_files = self.files()
         cache_report = {"enabled": self.use_cache, "status": "disabled", "path": None}
         if self.use_cache:
@@ -391,17 +411,27 @@ class ContextFinder:
                     if self.module_prefix(item["path"]) == focus_module
                 ]
                 focus_filtered_out = len(all_candidates) - len(candidates)
+        hints: set[str] = set()
+        knowledge = forest_knowledge.search(
+            self.root, self.task, self.keywords, self.anchors, candidates[:self.max_results],
+            self.knowledge_limit, self.knowledge_offset, history=self.knowledge_history,
+            source_hints=hints,
+        ) if self.knowledge_limit else {}
+        if hints:
+            self.promote_sources(all_candidates, all_files, hints)
+            if focus_module:
+                candidates = [item for item in all_candidates
+                              if self.module_prefix(item["path"]) == focus_module or "knowledge" in item["reasons"]]
+                if any(self.module_prefix(item["path"]) != focus_module for item in candidates[:self.max_results]):
+                    focus_module, focus_ambiguous = None, True
+                focus_filtered_out = len(all_candidates) - len(candidates)
         selected = candidates[: self.max_results]
-        related = self.related_tests(selected, all_candidates, all_files)
+        related, first_tests = self.related_tests(selected, all_candidates, all_files, focus_ambiguous)
         related_modules = self.related_modules(selected)
         if focus_module:
             related_modules = self.add_dependent_modules(focus_module, related_modules)
         core_members = self.core_members(focus_module, selected, related_modules)
         navigation = self.navigation(selected + related + core_members)
-        knowledge = forest_knowledge.search(
-            self.root, self.task, self.keywords, self.anchors, selected,
-            self.knowledge_limit, self.knowledge_offset, history=self.knowledge_history,
-        ) if self.knowledge_limit else {}
         return {
             "schema_version": "1.0",
             "task": self.task,
@@ -412,6 +442,7 @@ class ContextFinder:
             "locations": selected,
             "core_members": core_members,
             "related_tests": related,
+            "first_tests": first_tests,
             "related_modules": related_modules,
             "navigation": navigation,
             "cache": cache_report,
@@ -515,8 +546,8 @@ class ContextFinder:
 
     @staticmethod
     def is_test(relative: str) -> bool:
-        path = PurePosixPath(relative)
-        return bool({"test", "tests"} & set(path.parts)) or path.name.startswith("test_")
+        parts = relative.split("/")
+        return "test" in parts or "tests" in parts or parts[-1].startswith("test_")
 
     @staticmethod
     def module_prefix(relative: str) -> str:
@@ -530,19 +561,30 @@ class ContextFinder:
         selected: list[dict[str, Any]],
         candidates: list[dict[str, Any]],
         all_files: list[tuple[str, Path, str]],
-    ) -> list[dict[str, Any]]:
+        ambiguous: bool,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         selected_paths = {item["path"] for item in selected}
         test_candidates = {item["path"]: item for item in candidates if item["role"] == "test"}
+        tests_by_stem = defaultdict(list)
+        for relative, path, _ in all_files:
+            if self.is_test(relative):
+                tests_by_stem[path.stem].append(relative)
+        sources = [item for item in selected if item["role"] == "source"]
+        primary = [item for item in sources if {"anchor", "knowledge"}.intersection(item["reasons"])]
+        if not primary and not ambiguous:
+            primary = sources[:1]
+        first_tests = []
+        for source in primary[:3]:
+            test = self.first_test(source, tests_by_stem, test_candidates)
+            if test and test not in first_tests:
+                first_tests.append(test)
         related = []
         for item in selected:
             if item["role"] == "test":
                 continue
             stem = PurePosixPath(item["path"]).stem
-            expected_names = {f"test_{stem}", f"{stem}_test"}
-            for relative, _, _ in all_files:
-                if relative in selected_paths or not self.is_test(relative):
-                    continue
-                if PurePosixPath(relative).stem not in expected_names:
+            for relative in sorted(tests_by_stem[f"test_{stem}"] + tests_by_stem[f"{stem}_test"]):
+                if relative in selected_paths:
                     continue
                 test = test_candidates.get(relative, {
                     "path": relative,
@@ -557,7 +599,7 @@ class ContextFinder:
                 related.append(test)
                 selected_paths.add(relative)
                 if len(related) >= 3:
-                    return related
+                    return related, first_tests
         extras = sorted(
             (
                 item for item in test_candidates.values()
@@ -583,7 +625,43 @@ class ContextFinder:
                 break
             if len(related) >= 3:
                 break
-        return related
+        return related, first_tests
+
+    @staticmethod
+    def first_test(source: dict[str, Any], tests_by_stem: dict[str, list[str]],
+                   test_candidates: dict[str, dict[str, Any]]) -> str | None:
+        """Prefer a local counterpart, then a test referencing the same specific symbol."""
+        path = PurePosixPath(source["path"])
+        parents = path.parent.parts
+
+        def nearby(test: str) -> bool:
+            folder = PurePosixPath(test).parent.parts
+            if folder == parents:
+                return True
+            for index, part in enumerate(folder):
+                if part in {"test", "tests"}:
+                    prefix, tail = folder[:index], folder[index + 1:]
+                    if not prefix:
+                        mirror = parents[1:] if parents[:1] == ("src",) else parents
+                        return tail == mirror or (not tail and parents[:1] == ("src",))
+                    return parents[:index] == prefix and (not tail or parents[index:] == tail)
+            return False
+
+        named = [test for stem in (f"test_{path.stem}", f"{path.stem}_test")
+                 for test in tests_by_stem.get(stem, ())
+                 if PurePosixPath(test).suffix == path.suffix and nearby(test)]
+        if named:
+            return named[0] if len(named) == 1 else None
+        # Line previews cover only five lines. The full match set also covers later symbols.
+        symbols = {word for word in source["matches"] if "_" in word and word.isidentifier()}
+        if symbols:
+            linked = [test for test, item in test_candidates.items()
+                      if "content" in item["reasons"] and symbols.intersection(item["matches"])
+                      and PurePosixPath(test).suffix == path.suffix
+                      and nearby(test)]
+            if len(linked) == 1:
+                return linked[0]
+        return None
 
     def navigation(self, locations: list[dict[str, Any]]) -> list[str]:
         paths = []

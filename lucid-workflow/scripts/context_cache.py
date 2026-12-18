@@ -14,7 +14,7 @@ from typing import Any, Callable
 from yaml_common import file_lock
 
 
-CACHE_VERSION = "3"
+CACHE_VERSION = "4"
 
 
 class ContextCache:
@@ -74,6 +74,8 @@ class ContextCache:
         forest = self.root / ".doc-forest"
         if forest.is_dir():
             for current, directory_names, file_names in os.walk(forest, followlinks=False):
+                if Path(current) == forest and ".doc-forest" in directory_names:
+                    directory_names.remove(".doc-forest")
                 directory_names[:] = sorted(directory_names)
                 for name in sorted(file_names):
                     if name == "info.yml":
@@ -241,15 +243,16 @@ class ContextCache:
             return ""
         self.total_bytes += size
         self.source_reads += 1
-        return text
+        # The cache only supplies keyword matches and line numbers.
+        return text.casefold()
 
     def query(self, keywords: list[str], anchors: list[str]) -> list[dict[str, Any]]:
         self.connection.create_function("casefold", 1, lambda value: value.casefold())
         conditions = []
         parameters = []
         for keyword in keywords:
-            for column in ("path", "file_description", "directory_description", "content"):
-                conditions.append(f"instr(casefold({column}), ?) > 0")
+            for column in ("casefold(path)", "file_description", "content"):
+                conditions.append(f"instr({column}, ?) > 0")
                 parameters.append(keyword)
         for anchor in anchors:
             conditions.append("path = ?")

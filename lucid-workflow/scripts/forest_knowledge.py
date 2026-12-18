@@ -310,7 +310,8 @@ class DeliveryHistory:
 
 
 def search(root: Path, task: str, keywords: list[str], anchors: list[str], locations: list[dict],
-           limit: int = 3, offset: int = 0, kind: str = "", history: DeliveryHistory | None = None) -> dict:
+           limit: int = 3, offset: int = 0, kind: str = "", history: DeliveryHistory | None = None,
+           source_hints: set[str] | None = None) -> dict:
     """Rank matching entries, never inject the entire document or its ancestors."""
     if kind and kind not in KINDS:
         raise ValueError("未知的知识类型")
@@ -346,6 +347,7 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
                 weight = (45 if path in anchors else 30) if not depth else 15
                 linked[key] = max(linked.get(key, 0), weight)
     ranked = []
+    match = {}
     fallback = []
     matched_topic = False
     candidates = explicit if explicit else matches.keys() | linked.keys()
@@ -364,6 +366,8 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
         strong = exact or shared >= 2 or (title_hits and len(terms) == 1)
         if strong or key in explicit:
             matched_topic = True
+        match[key] = ("id" if key in explicit else "title" if exact else "terms" if strong
+                      else "context" if key in inherited_context else "path")
         if not (strong or key in explicit or key in inherited_context):
             # A symbol-only lookup can still identify one unambiguous topic.
             # Do not fill spare slots with unrelated notes on the same file.
@@ -380,6 +384,11 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
     if not ranked:
         return {}
     ranked.sort()
+    # Only direct topic hits can promote code. Delivery history suppresses text, not navigation.
+    if source_hints is not None and not anchors:
+        for _, key in ranked[offset:offset + limit]:
+            if match[key] in {"id", "title"}:
+                source_hints.update(catalog.rows[key].get("related_paths", ()))
     if history is not None:
         page, next_offset = history.page(ranked, catalog.rows, offset, limit, explicit)
     else:
@@ -391,11 +400,12 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
     for key in page:
         row = catalog.rows[key]
         hit = {field: row[field] for field in ("id", "kind", "path", "line", "title")}
+        hit["match"] = match[key]
         if key in catalog.replaced:
             hit["superseded_by"] = catalog.replaced[key]
         body = row["content"]
-        if len(body) > 320:
-            hit["truncated"] = True
+        hit["truncated"] = len(body) > 320
+        if hit["truncated"]:
             if row["kind"] == "runbook":
                 # Never present steps without their preconditions or rollback instructions.
                 output.append(hit)

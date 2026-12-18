@@ -81,9 +81,9 @@ directories:
 
 已接入森林的项目用 MCP 维护。以下调用都带绝对路径 `project_root`。
 
-- 定位代码时用 `forest.locate_readonly` 或 `forest.locate`。默认最多返回 3 条相关知识，每条正文最多 320 字。`knowledge_limit=0` 跳过，最多可设 10。按需将 `knowledge_next` 传给 `knowledge_offset`。无命中省略知识字段。出现 `knowledge_error` 时用 `forest.validate` 核查，不能当成没有约束。
+- 定位代码时用 `forest.locate_readonly` 或 `forest.locate`。默认最多返回 3 条相关知识，每条正文最多 320 字。`knowledge_limit=0` 跳过，最多可设 10。按需将 `knowledge_next` 传给 `knowledge_offset`。无命中省略知识字段。命中含来源路径、行号和匹配依据（`match`）。`truncated=false` 表示该条正文完整，可直接使用。编辑前按 ID 取最新版本。出现 `knowledge_error` 时用 `forest.validate` 核查，不能当成没有约束。
 - 任务内调用两个定位工具和 `knowledge.read` 时都传 `session_id` 和 `task_id`。同一项目、会话与任务只自动返回一次同版本的条目，更新后重新返回。按 ID 仍可随时读原文。未传两者时保持无状态。历史只保存在服务内存，最多 128 个任务、每个任务 1024 条，重启或淘汰后可再次命中。
-- 优先按标题和正文定位，保留主路径上级的共享背景。仅有路径线索时，主文件关联多个不同主题则不猜测，补充业务关键词或指定 ID 即可。
+- 优先按标题和正文定位，保留主路径上级的共享背景。未指定路径时，标题或 ID 直接命中的条目会提升关联源码排名。目录不会展开，去重后仍可定位源码。仅有路径线索时，主文件关联多个不同主题则不猜测，补充业务关键词或指定 ID 即可。
 - 只查知识时用 `knowledge.read(task=…)`。例如 `knowledge.read(task="恢复购买", kind="spec")` 只查相关规格。类型过滤在分页前完成，可用 `limit` 和 `offset` 翻页。长操作手册只返回标题和定位信息，避免漏读前置或回滚步骤。遇到 `truncated` 或要修改时用 `knowledge.read(entry_id=…)` 读取原文和版本。
 - 新增用 `knowledge.upsert(kind=…, title=…, content=…, related_paths=[…])`。关联路径相对项目根，目录可绑定共享背景。主题默认取关联路径的公共目录，也可指定相对主题路径，例如 `topic="payment/order/recovery"`。同一主题内相同记录复用 ID。
 - 更新除 ADR 外的条目时提供 `entry_id` 和最新 `revision`，省略关联路径即保留。版本冲突先重读。替代决策用新 ADR 的 `supersedes` 引用原 ID，历史决定仍可按 ID 查阅。

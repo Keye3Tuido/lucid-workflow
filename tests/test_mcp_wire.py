@@ -577,6 +577,19 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         )["report"]
         self.assertIn("src/main.py", [item["path"] for item in located["locations"]])
         self.assertEqual(readonly_located["locations"], located["locations"])
+        self.assertNotIn("cache", located)
+        self.assertNotIn("score", located["locations"][0])
+        full = self.data(await self.call(0, "forest.locate_readonly", {
+            "project_root": str(project_root), "task": "恢复购买", "keywords": ["restore"],
+            "details": True,
+        }))["report"]
+        self.assertIn("score", full["locations"][0])
+        self.assertIn("scan", full)
+        self.assertFalse(full["cache"]["enabled"])
+        empty = self.data(await self.call(0, "forest.locate_readonly", {
+            "project_root": str(project_root), "task": "unlikelysymbolxyz",
+        }))["report"]
+        self.assertEqual(empty, {"locations": []})
         cache = self.database.parent / "cache"
         before = {file: file.stat().st_mtime_ns for file in cache.iterdir()}
         self.data(await self.call(0, "forest.locate_readonly", {
@@ -593,6 +606,9 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         for tool in ("forest.locate_readonly", "forest.locate"):
             hits = self.data(await self.call(1, tool, {**project_args, "task": "恢复购买"}))["report"]
             self.assertEqual(hits["knowledge"][0]["id"], record["id"])
+            self.assertEqual(hits["knowledge"][0]["match"], "title")
+            self.assertFalse(hits["knowledge"][0]["truncated"])
+            self.assertIn("无需重读", hits["knowledge_hint"])
         detail = self.data(await self.call(2, "knowledge.read", {
             **project_args, "entry_id": record["id"],
         }))["report"]
@@ -603,6 +619,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 **project_args, "task": "恢复购买",
             }))["report"]
         self.assertEqual(search["knowledge"][0]["id"], record["id"])
+        self.assertIn("无需重读", search["knowledge_hint"])
         for kind in ("spec", "architecture", "glossary", "runbook"):
             created = self.data(await self.call(0, "knowledge.upsert", {
                 **project_args, "kind": kind, "title": "恢复购买", "content": f"{kind} 说明",
@@ -616,6 +633,18 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             }))["report"]
             self.assertEqual(full["kind"], kind)
             self.assertEqual(full["content"], f"{kind} 说明")
+        long_note = self.data(await self.call(0, "knowledge.upsert", {
+            **project_args, "kind": "runbook", "title": "恢复购买步骤", "content": "操作步骤" * 90,
+        }))["report"]
+        page = self.data(await self.call(0, "knowledge.read", {
+            **project_args, "task": "恢复购买步骤", "limit": 1,
+        }))["report"]
+        self.assertEqual(page["knowledge"][0]["id"], long_note["id"])
+        self.assertTrue(page["knowledge"][0]["truncated"])
+        self.assertNotIn("content", page["knowledge"][0])
+        self.assertIn("knowledge.read", page["knowledge_hint"])
+        self.assertNotIn("无需重读", page["knowledge_hint"])
+        self.assertEqual(page["knowledge_next"], 1)
         self.assert_tool_error(await self.call(0, "knowledge.upsert", {
             **project_args, "title": "恢复购买", "content": "冲突", "kind": "scenario",
             "entry_id": record["id"], "revision": "old",

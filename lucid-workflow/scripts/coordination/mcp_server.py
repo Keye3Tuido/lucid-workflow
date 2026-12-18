@@ -837,6 +837,20 @@ def create_server(
         with history_lock:
             return task_history(root, session_id, task_id)
 
+    def knowledge_guidance(report: dict[str, Any]) -> ReportResult:
+        guidance = {}
+        if report.get("first_tests"):
+            guidance["first_tests"] = report["first_tests"]
+            guidance["test_hint"] = "首轮只运行 first_tests 和新增用例，再按影响范围和验收要求扩测。"
+        if hits := report.get("knowledge"):
+            hint = "完整条目无需重读。直接核对源码，避免重复搜索文档。" if any(not hit["truncated"] for hit in hits) else ""
+            if any(hit["truncated"] for hit in hits):
+                hint += "截断条目用 knowledge.read(entry_id=…) 补全。"
+            if "knowledge_next" in report:
+                hint += "仍有下一页。"
+            guidance["knowledge_hint"] = hint
+        return {"report": {**guidance, **report}}
+
     @server.tool(name="forest.locate", structured_output=True)
     def locate(
         project_root: str,
@@ -848,8 +862,9 @@ def create_server(
         knowledge_limit: int = 3,
         knowledge_offset: int = 0,
         session_id: str = "", task_id: str = "",
+        details: bool = False,
     ) -> ReportResult:
-        """Locate code and knowledge. Pass session_id and task_id to omit unchanged entries, knowledge_limit=0 for code only."""
+        """Locate related terms together. Start with first_tests. Pass session_id and task_id for deduplication, knowledge_limit=0 for code only, details=true for diagnostics."""
         root = project_path(project_root)
         cache_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
         cache_path = state_directory / "cache" / f"{cache_key}.sqlite"
@@ -866,7 +881,19 @@ def create_server(
                 if cache_path.is_file():
                     cache_path.touch()
                 prune_cache(cache_path.parent, time.time())
-        return {"report": report}
+        if not details:
+            # Keep actionable paths, evidence and warnings. Omit echoed input and routine diagnostics.
+            for key in ("task", "keywords", "cache", "schema_version", "limitations"):
+                report.pop(key)
+            report["scan"] = {key: report["scan"][key] for key in (
+                "truncated", "skipped_large_files", "skipped_binary_files", "omitted_candidates",
+            ) if report["scan"][key]}
+            report = {key: value for key, value in report.items() if value or key == "locations"}
+            if report.get("first_tests"):
+                report.pop("related_tests", None)
+            for item in report["locations"] + report.get("related_tests", []):
+                del item["score"], item["matches"]
+        return knowledge_guidance(report)
 
     @server.tool(name="forest.locate_readonly", annotations=READ_ONLY, structured_output=True)
     def locate_readonly(
@@ -878,11 +905,12 @@ def create_server(
         knowledge_limit: int = 3,
         knowledge_offset: int = 0,
         session_id: str = "", task_id: str = "",
+        details: bool = False,
     ) -> ReportResult:
-        """Locate without persistent cache. Pass session_id and task_id to omit unchanged entries. Page with knowledge_next."""
+        """Locate related terms together without disk cache. Start with first_tests. Pass session_id and task_id for deduplication, details=true for diagnostics. Page with knowledge_next."""
         return locate(project_root, task, keywords, paths, max_results, no_cache=True,
                       knowledge_limit=knowledge_limit, knowledge_offset=knowledge_offset,
-                      session_id=session_id, task_id=task_id)
+                      session_id=session_id, task_id=task_id, details=details)
 
     def knowledge_root(project_root: str) -> Path:
         with forest_config_errors():
@@ -906,7 +934,7 @@ def create_server(
                 if history is not None:
                     history.remember(row)
                 return {"report": row}
-            return {"report": forest_knowledge.search(root, task, [], [], [], limit, offset, kind, history)}
+            return knowledge_guidance(forest_knowledge.search(root, task, [], [], [], limit, offset, kind, history))
         except (ValueError, OSError) as exc:
             raise ToolError(f"knowledge_invalid: {exc}") from exc
 

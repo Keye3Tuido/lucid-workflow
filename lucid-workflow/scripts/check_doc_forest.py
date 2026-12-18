@@ -100,6 +100,8 @@ class ForestChecker:
             raise ConfigError(str(exc)) from exc
         self.allowlist = self.config["forest"]["allowlist"]
         self.excluded = self.config["forest"]["excluded_paths"]
+        self.excluded_names = {path for path in self.excluded if "/" not in path}
+        self.excluded_paths = [path for path in self.excluded if "/" in path]
 
     def add(self, code: str, path: str, message: str) -> None:
         self.findings.append({"code": code, "path": path, "message": message})
@@ -111,17 +113,15 @@ class ForestChecker:
         return self.forest_root if relative == "." else self.forest_root / relative
 
     def is_excluded(self, relative: str) -> bool:
-        if PurePosixPath(relative).name in GENERATED_STATE_FILES:
+        parts = relative.split("/")
+        if parts[-1] in GENERATED_STATE_FILES or not self.excluded_names.isdisjoint(parts):
             return True
         if relative == ".doc-forest" or relative.startswith(".doc-forest/"):
             return True
         if relative == ".cache" or relative.startswith(".cache/"):
             return True
-        for excluded in self.excluded:
-            if "/" not in excluded:
-                if excluded in PurePosixPath(relative).parts:
-                    return True
-            elif relative == excluded or relative.startswith(f"{excluded}/"):
+        for excluded in self.excluded_paths:
+            if relative == excluded or relative.startswith(f"{excluded}/"):
                 return True
         return False
 

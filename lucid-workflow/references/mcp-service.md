@@ -67,7 +67,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 | 要求 | `requirements.list_readonly` 查询要求及其版本。`requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`、`requirements.inherit`，复用现有 YAML 校验、锁和审计 |
 | 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.release`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
 | 问题 | `questions.ask`、`questions.answer`、`questions.apply`、`questions.list`。同一会话内同类型和同文本的问题复用原记录 |
-| Forest | `forest.locate_readonly` 不使用持久化缓存。`forest.locate` 默认使用缓存。两个工具均定向返回文件、模块和行号。`forest.validate` 执行结构检查 |
+| Forest | `forest.locate_readonly` 不使用持久化缓存。`forest.locate` 默认使用缓存。`first_tests` 最多推荐 3 个首轮测试，优先对应文件名，再查唯一匹配的符号。无把握时省略。需要其他相关测试、评分、缓存与扫描统计时传 `details=true`。`forest.validate` 执行结构检查 |
 | 项目知识 | `knowledge.read` 按 ID 读取或按任务搜索，可用 `kind` 限定类型，`knowledge.upsert` 写入项目共享条目。见[项目知识](content-guidance.md#项目知识) |
 | 透明审计 | `events.list` 查询协调事件，不重复保存完整验收原话 |
 
@@ -79,7 +79,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 尚未初始化的会话，`workflow.bootstrap_readonly` 返回 `requirements: null`，`requirements.list_readonly` 返回 `document: null`，两者的 `revision` 均为 `null`。已有记录损坏、缺失或归属不一致时会报错。登记第一条要求时，`requirements.upsert` 会初始化会话。只需保存新会话的空复核时，可向 `workflow.checkpoint` 提交 `project_root` 和 `requirement_results: []`，服务会初始化会话。验收任务或复核已有会话时，须传当前 `revision`。
 
-已发布的 `workflow.bootstrap`、`requirements.list` 和 `forest.locate` 保留原有初始化、登记和缓存行为。旧服务缺少只读入口时可继续使用这些工具。需要利用持久化缓存时，选用 `forest.locate`。
+已发布的 `workflow.bootstrap`、`requirements.list` 和 `forest.locate` 保留原有初始化、登记和缓存行为。需要利用持久化缓存时，选用 `forest.locate`。
 
 ### 项目标识与现有任务
 

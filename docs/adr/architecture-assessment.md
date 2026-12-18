@@ -22,7 +22,7 @@ Status: maintained by cleararch. Sections 1-3 are regenerated from the code on e
 | DEP-10 | auto | pass | no framework base classes or annotations inside |
 | DEP-11 | semantic | review | judged per change; see section 4 |
 | CMP-01 | semantic | review | judged per change; see section 4 |
-| CMP-02 | measure | info | 1 of 139 frequently co-changing file pairs cross component boundaries |
+| CMP-02 | measure | info | 1 of 148 frequently co-changing file pairs cross component boundaries |
 | CMP-03 | measure | info | no interface has 8 or more methods |
 | CMP-04 | measure | warn | release metadata: package.json, pyproject.toml |
 | CMP-05 | measure | info | 2 components; toward CCP (split by change) |
@@ -90,13 +90,13 @@ inner layers depend on abstractions or entities
 
 ### CMP-02
 
-1 of 139 frequently co-changing file pairs cross component boundaries
+1 of 148 frequently co-changing file pairs cross component boundaries
 
 ```json
 {
-  "co_changing_pairs": 139,
+  "co_changing_pairs": 148,
   "pairs_across_components": 1,
-  "pairs_within_components": 138,
+  "pairs_within_components": 147,
   "window_days": 90
 }
 ```
@@ -136,11 +136,11 @@ release metadata: package.json, pyproject.toml
 
 ```json
 {
-  "co_changes": 139,
+  "co_changes": 148,
   "components": 2,
-  "cross_component_co_changes": 28,
+  "cross_component_co_changes": 33,
   "files_per_component": {
-    "lucid-workflow-scripts": 13,
+    "lucid-workflow-scripts": 14,
     "lucid-workflow-scripts-coordination": 6
   }
 }
@@ -249,7 +249,7 @@ main holds 0 types and 0 branches
 
 ```json
 {
-  "test_files": 16,
+  "test_files": 17,
   "test_only_inner_layers": 0,
   "tests_through_outer_layers": 0
 }
@@ -307,6 +307,7 @@ external libraries per layer; inner layers use 0
     "coordination",
     "forest_architecture",
     "forest_context",
+    "forest_knowledge",
     "functools",
     "hashlib",
     "install",
@@ -326,8 +327,7 @@ external libraries per layer; inner layers use 0
     "tarfile",
     "tempfile",
     "time",
-    "types",
-    "unittest"
+    "types"
   ],
   "adapters": [
     "__future__",
@@ -340,6 +340,8 @@ external libraries per layer; inner layers use 0
     "copy",
     "datetime",
     "fcntl",
+    "forest_knowledge",
+    "functools",
     "hashlib",
     "http",
     "install_links",
@@ -357,9 +359,7 @@ external libraries per layer; inner layers use 0
     "state_audit",
     "subprocess",
     "sys",
-    "tarfile",
-    "tempfile",
-    "typing"
+    "tarfile"
   ],
   "frameworks": [
     "__future__",
@@ -371,6 +371,8 @@ external libraries per layer; inner layers use 0
     "datetime",
     "fcntl",
     "forest_context",
+    "forest_knowledge",
+    "functools",
     "hashlib",
     "json",
     "logging",
@@ -387,11 +389,9 @@ external libraries per layer; inner layers use 0
     "subprocess",
     "sys",
     "tempfile",
+    "threading",
     "time",
-    "typing",
-    "uuid",
-    "uvicorn",
-    "venv"
+    "typing"
   ]
 }
 ```
@@ -403,8 +403,8 @@ change rate per component (boundaries belong between different rates)
 ```json
 {
   "commits_per_component": {
-    "lucid-workflow-scripts": 7,
-    "lucid-workflow-scripts-coordination": 7
+    "lucid-workflow-scripts": 8,
+    "lucid-workflow-scripts-coordination": 10
   },
   "window_days": 90
 }
@@ -475,3 +475,6 @@ decoupling mode: source-level (one deployable)
 - **CMP-01** (2026-12-14, agent): 保留协调核心、MCP 接口和两组对应测试的现有分工。 Reason: core.py 服务任务执行者并在事务中统一校验状态，mcp_server.py 服务 MCP 调用方并处理诊断。test_mcp_coordinator.py 与 test_mcp_wire.py 分别验证这两类行为，未引入额外职责。
 - **CMP-01** (2026-12-14, agent): 协调核心与接口分工保持不变，验收事务由核心管理，复核和诊断由接口协调。 Reason: core.py 为任务执行者提供事务和租约，mcp_server.py 处理调用方的会话归属及复核，test_mcp_coordinator.py 与 test_mcp_wire.py 分别覆盖这两组行为。
 - **CMP-01** (2026-12-14, agent): 继续按协调事务、服务接口和测试职责分离。 Reason: core.py 负责执行者任务及事务回执，mcp_server.py 面向调用者处理恢复结果；test_mcp_coordinator.py 和 test_mcp_wire.py 分别覆盖协调逻辑与端到端恢复。
+- **CMP-01** (2026-12-15, agent): No split needed: v1.5.3 only adds docstrings to existing MCP tool functions and one catalog test; module responsibilities and actors are unchanged. Reason: Diff is 13 docstring lines in mcp_server.py and one 5-line test in test_mcp_wire.py; core.py and test_mcp_coordinator.py were not modified.
+- **CMP-01** (2026-12-18, agent): 定位接口和协议测试均服务于调用定位工具的开发者。排序由森林模块负责，MCP 仅裁剪返回字段，协调状态逻辑不变。 Reason: 本轮未修改 core.py 或 test_mcp_coordinator.py。两种定位入口复用相同的响应处理和协议测试。
+- **CMP-01** (2026-12-18, agent): 面向调用定位工具的开发者，MCP 层只展示操作提示，首轮测试选择与知识匹配留在各自的森林模块。 Reason: 协议测试覆盖完整条目、分页、截断和单条读取，未向协调事务层引入匹配规则。

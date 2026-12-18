@@ -81,6 +81,28 @@ class ContextTests(unittest.TestCase):
             files=[{"name": "test_checker.py", "purpose": "检查器回归测试"}],
         )
 
+    def test_first_tests_prefer_primary_mirror_over_broad_matches(self):
+        self.build_project()
+        (self.root / "tests/test_integration.py").write_text("check_forest()\n" * 5)
+        (self.root / "tests/test_unrelated.py").write_text("pass")
+        for cached in (False, True):
+            for limit in (1, 10):
+                report = find_context(self.root, "check_forest", anchors=["src/checker.py"],
+                                      use_cache=cached, max_results=limit)
+                self.assertEqual(report["first_tests"], ["tests/test_checker.py"])
+
+    def test_first_tests_fall_back_only_on_specific_shared_terms(self):
+        self.build_project()
+        (self.root / "tests/test_checker.py").unlink()
+        (self.root / "tests/validation_test.py").write_text("check_forest()")
+        (self.root / "tests/test_generic.py").write_text("structure")
+        (self.root / "other/tests").mkdir(parents=True)
+        (self.root / "other/tests/test_checker.py").write_text("check_forest()")
+        options = {"anchors": ["src/checker.py"], "max_results": 1, "use_cache": False}
+        self.assertEqual(find_context(self.root, "check_forest", **options)["first_tests"],
+                         ["tests/validation_test.py"])
+        self.assertFalse(find_context(self.root, "structure", **options).get("first_tests"))
+
     def test_generated_audit_and_lock_files_are_not_scanned(self):
         self.build_project()
         for name in (".agent-workflow-audit.jsonl", "..todos.yml.lock", "notes.jsonl", "uv.lock"):

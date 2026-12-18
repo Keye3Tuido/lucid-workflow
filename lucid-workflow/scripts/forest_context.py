@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -38,6 +39,16 @@ def derive_keywords(task: str, explicit: list[str]) -> list[str]:
             keywords.append(value)
     if keywords:
         return keywords[:20]
+    # Calls often spell the owner and method together, definitions separately.
+    # Keep file names intact and retain private identifiers' leading underscores.
+    for match in re.finditer(r"\b[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+", task, re.ASCII):
+        owner, member = match[0].split(".")[-2:]
+        if task.startswith("(", match.end()) or "_" in member or (owner[0].isupper() and len(member) > 3):
+            for part in (member, owner):
+                if len(part) > 1 and part.casefold() not in keywords:
+                    keywords.append(part.casefold())
+                    if len(keywords) == 20:
+                        return keywords
     candidates = re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{1,}|[\u4e00-\u9fff]{2,}", task)
     for candidate in candidates:
         parts = [candidate]
@@ -46,7 +57,7 @@ def derive_keywords(task: str, explicit: list[str]) -> list[str]:
             if not parts:
                 parts = [candidate]
         for part in parts:
-            value = part.casefold().strip("._-")
+            value = part.casefold().strip(".-")
             if len(value) < 2 or value in STOPWORDS:
                 continue
             if value not in keywords:
@@ -61,7 +72,7 @@ class ContextFinder:
         task: str,
         keywords: list[str] | None = None,
         anchors: list[str] | None = None,
-        max_results: int = 10,
+        max_results: int | None = 10,
         max_file_bytes: int = 262144,
         max_total_bytes: int = 8388608,
         use_cache: bool = True,
@@ -71,7 +82,7 @@ class ContextFinder:
         knowledge_offset: int = 0,
         knowledge_history: forest_knowledge.DeliveryHistory | None = None,
     ):
-        if max_results < 1 or max_file_bytes < 1 or max_total_bytes < 1:
+        if (max_results is not None and max_results < 1) or max_file_bytes < 1 or max_total_bytes < 1:
             raise ConfigError("结果数和字节预算必须为正整数")
         if not 0 <= knowledge_limit <= 10 or knowledge_offset < 0:
             raise ConfigError("知识条数应为 0 到 10，偏移量不能为负")
@@ -81,7 +92,8 @@ class ContextFinder:
         self.task = task
         self.keywords = derive_keywords(task, keywords or [])
         self.anchors = [normalize_project_path(value) for value in anchors or []]
-        self.max_results = max_results
+        self.compact = max_results is None
+        self.max_results = 1 if max_results is None else max_results
         self.max_file_bytes = max_file_bytes
         self.max_total_bytes = max_total_bytes
         self.use_cache = use_cache
@@ -98,6 +110,7 @@ class ContextFinder:
                 pass
         self.expected = self.checker.expected
         self.module_metadata_cache = {}
+        self.content_symbols: dict[str, set[str]] = {}
         self.total_bytes = 0
         self.content_files = 0
         self.source_reads = 0
@@ -198,7 +211,7 @@ class ContextFinder:
             return ""
         self.total_bytes += size
         self.source_reads += 1
-        return text.casefold()
+        return text
 
     def text_matches(self, content: str) -> tuple[dict[str, int], list[dict[str, Any]]]:
         if not content:
@@ -229,7 +242,9 @@ class ContextFinder:
             keyword for keyword in self.keywords
             if keyword in folded_path or keyword in file_description
         }
-        counts, lines = self.text_matches(record["content"])
+        counts, lines = self.text_matches(record["content"].casefold())
+        if counts:
+            self.content_symbols[relative] = {word for word in counts if "_" in word and word.isidentifier()}
         matched.update(counts)
         anchored = any(
             relative == anchor or relative.startswith(f"{anchor}/")
@@ -354,12 +369,75 @@ class ContextFinder:
                                "matches": [], "lines": [], "reasons": ["knowledge"]})
         candidates.sort(key=lambda item: (-item["score"], item["path"]))
 
+    def alternative_paths(self, candidates: list[dict[str, Any]]) -> list[str]:
+        """Keep navigation for broad searches without expanding every match."""
+        if not self.compact or len(candidates) < 2:
+            return []
+        top = candidates[0]
+        if self.anchors == [top["path"]]:
+            return []
+        if not self.anchors and top["role"] == "source":
+            if "knowledge" in top["reasons"] or any("_" in x for x in top["matches"]):
+                return []
+            if any(a in top["matches"] and b in top["matches"] for a, b in
+                   re.findall(r"\b(\w+)\.(\w+)\(", self.task.casefold(), re.ASCII)):
+                return []
+        return [item["path"] for item in candidates[1:10]]
+
+    def exact_source(self, files: list[tuple[str, Path, str]]) -> str | None:
+        """A named counterpart needs only the file list, not a project content scan."""
+        if not self.compact or len(self.anchors) != 1:
+            return None
+        target = self.anchors[0]
+        if self.is_test(target) or not any(path == target for path, _, _ in files):
+            return None
+        tests = defaultdict(list)
+        for relative, path, _ in files:
+            if self.is_test(relative):
+                tests[path.stem].append(relative)
+        return target if self.first_test({"path": target}, tests, {}) else None
+
+    @staticmethod
+    def function_ranges(content: str, symbols: set[str], *, tests: bool = False) -> dict:
+        """Inclusive line spans. Parse only the selected Python file and first test."""
+        if not symbols or "def " not in content:
+            return {}
+        try:
+            tree = ast.parse(content, filename="<forest>")
+        except (SyntaxError, ValueError, RecursionError):
+            return {}
+        found = defaultdict(list)
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if tests:
+                if not node.name.startswith("test"):
+                    continue
+                names = {n.id.casefold() for n in ast.walk(node) if isinstance(n, ast.Name)}
+                names.update(n.attr.casefold() for n in ast.walk(node) if isinstance(n, ast.Attribute))
+                if symbols.isdisjoint(names):
+                    continue
+            elif node.name.casefold() not in symbols:
+                continue
+            start = node.decorator_list[0].lineno if node.decorator_list else node.lineno
+            found[node.name].append([start, node.end_lineno])
+            if sum(map(len, found.values())) >= (2 if tests else 5):
+                break
+        return dict(found)
+
     def run(self) -> dict[str, Any]:
         if not self.expected:
             self.checker.enumerate_expected()
         all_files = self.files()
+        if self.compact and not self.anchors:
+            # Only infer paths already enumerated within the forest, never open user text.
+            tokens = set(re.findall(r"[a-zA-Z0-9_./-]+", self.task))
+            paths = [path for path, _, _ in all_files if "/" in path and path in tokens]
+            if len(paths) == 1:
+                self.anchors = paths
+        target = self.exact_source(all_files)
         cache_report = {"enabled": self.use_cache, "status": "disabled", "path": None}
-        if self.use_cache:
+        if self.use_cache and not target:
             cache_path = self.cache_path
             cache = ContextCache(
                 self.root,
@@ -388,6 +466,8 @@ class ContextFinder:
         else:
             records = []
             for relative, path, parent in all_files:
+                if target and relative != target:
+                    continue
                 directory_description, file_description = self.descriptions(parent, path.name)
                 records.append({
                     "path": relative,
@@ -415,7 +495,7 @@ class ContextFinder:
         knowledge = forest_knowledge.search(
             self.root, self.task, self.keywords, self.anchors, candidates[:self.max_results],
             self.knowledge_limit, self.knowledge_offset, history=self.knowledge_history,
-            source_hints=hints,
+            source_hints=hints, automatic=True,
         ) if self.knowledge_limit else {}
         if hints:
             self.promote_sources(all_candidates, all_files, hints)
@@ -426,7 +506,19 @@ class ContextFinder:
                     focus_module, focus_ambiguous = None, True
                 focus_filtered_out = len(all_candidates) - len(candidates)
         selected = candidates[: self.max_results]
+        alternatives = self.alternative_paths(candidates)
         related, first_tests = self.related_tests(selected, all_candidates, all_files, focus_ambiguous)
+        test_ranges = []
+        if self.compact and selected and selected[0]["path"].endswith(".py"):
+            top = selected[0]
+            content = {r["path"]: r["content"] for r in records}
+            definitions = self.function_ranges(content.get(top["path"], ""), set(top["matches"]))
+            if definitions:
+                top["definitions"] = definitions
+                if first_tests:
+                    symbols = {name.casefold() for name in definitions}
+                    spans = self.function_ranges(content.get(first_tests[0], ""), symbols, tests=True)
+                    test_ranges = sorted(span for group in spans.values() for span in group)
         related_modules = self.related_modules(selected)
         if focus_module:
             related_modules = self.add_dependent_modules(focus_module, related_modules)
@@ -440,9 +532,11 @@ class ContextFinder:
             "focus_module": focus_module,
             "focus_ambiguous": focus_ambiguous,
             "locations": selected,
+            **({"alternative_paths": alternatives} if alternatives else {}),
             "core_members": core_members,
             "related_tests": related,
             "first_tests": first_tests,
+            **({"test_ranges": test_ranges} if test_ranges else {}),
             "related_modules": related_modules,
             "navigation": navigation,
             "cache": cache_report,
@@ -544,10 +638,7 @@ class ContextFinder:
         result.sort(key=lambda item: item["path"])
         return result
 
-    @staticmethod
-    def is_test(relative: str) -> bool:
-        parts = relative.split("/")
-        return "test" in parts or "tests" in parts or parts[-1].startswith("test_")
+    is_test = staticmethod(ContextCache.is_test)
 
     @staticmethod
     def module_prefix(relative: str) -> str:
@@ -627,8 +718,7 @@ class ContextFinder:
                 break
         return related, first_tests
 
-    @staticmethod
-    def first_test(source: dict[str, Any], tests_by_stem: dict[str, list[str]],
+    def first_test(self, source: dict[str, Any], tests_by_stem: dict[str, list[str]],
                    test_candidates: dict[str, dict[str, Any]]) -> str | None:
         """Prefer a local counterpart, then a test referencing the same specific symbol."""
         path = PurePosixPath(source["path"])
@@ -653,10 +743,10 @@ class ContextFinder:
         if named:
             return named[0] if len(named) == 1 else None
         # Line previews cover only five lines. The full match set also covers later symbols.
-        symbols = {word for word in source["matches"] if "_" in word and word.isidentifier()}
+        symbols = self.content_symbols.get(source["path"])
         if symbols:
-            linked = [test for test, item in test_candidates.items()
-                      if "content" in item["reasons"] and symbols.intersection(item["matches"])
+            linked = [test for test in test_candidates
+                      if symbols.intersection(self.content_symbols.get(test, ()))
                       and PurePosixPath(test).suffix == path.suffix
                       and nearby(test)]
             if len(linked) == 1:

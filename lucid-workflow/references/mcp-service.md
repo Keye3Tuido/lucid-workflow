@@ -67,7 +67,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 | 要求 | `requirements.list_readonly` 查询要求及其版本。`requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`、`requirements.inherit`，复用现有 YAML 校验、锁和审计 |
 | 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.release`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
 | 问题 | `questions.ask`、`questions.answer`、`questions.apply`、`questions.list`。同一会话内同类型和同文本的问题复用原记录 |
-| Forest | `forest.locate_readonly` 不使用持久化缓存。`forest.locate` 默认使用缓存。`first_tests` 最多推荐 3 个首轮测试，优先对应文件名，再查唯一匹配的符号。无把握时省略。需要其他相关测试、评分、缓存与扫描统计时传 `details=true`。`forest.validate` 执行结构检查 |
+| Forest | `forest.locate_readonly` 不使用持久化缓存。`forest.locate` 默认使用缓存。定位会从原文提取限定名中的标识符，显式 `keywords` 优先。默认展开一项，宽泛查询另附最多 9 个 `alternative_paths`。显式 `max_results` 指定展开上限并关闭附加路径。`first_tests` 最多推荐 3 个首轮测试，优先对应文件名，再查唯一匹配的符号。无把握时省略。默认首项给 Python 函数原名与 `definitions` 行段，含装饰器，起止均从 1 开始且包含末行。已扫描的首个测试文件有直接符号引用时，`test_ranges` 最多给两个相关测试行段。解析失败回退到 `lines`。原文包含单一有效相对路径或显式给定单文件锚点，有唯一同名测试时只读该文件正文。显式指定 `max_results` 可恢复扩展扫描。需要完整命中依据、知识路径与行号、其他相关测试、评分和扫描统计时传 `details=true`。`forest.validate` 执行结构检查 |
 | 项目知识 | `knowledge.read` 按 ID 读取或按任务搜索，可用 `kind` 限定类型，`knowledge.upsert` 写入项目共享条目。见[项目知识](content-guidance.md#项目知识) |
 | 透明审计 | `events.list` 查询协调事件，不重复保存完整验收原话 |
 
@@ -92,7 +92,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 ### 会话与逐条复核
 
 - 每轮开工前调用 `workflow.bootstrap_readonly(project, session_id, project_root)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
-- `requirements.upsert` 收到非空 `task_ids` 且未指定 `scope` 时，会使用 `task` 范围。任务要求未填写失效条件时，默认为所有关联任务均已验收或取消后。更新时会保留已有条件，除非调用方提供替换值。
+- `requirements.upsert` 返回 `result.id` 和锁内生成的 `result.revision`。掌握完整要求时可直接用于复核。发生版本冲突时重新读取并核对变化。收到非空 `task_ids` 且未指定 `scope` 时，会使用 `task` 范围。任务要求未填写失效条件时，默认为所有关联任务均已验收或取消后。更新时会保留已有条件，除非调用方提供替换值。
 - `questions.ask` 保存当前会话的问题、类型、原因、必要背景和关联的会话要求 ID。`kind="decision"` 需要说明不确定性影响什么。`questions.answer` 和 `questions.apply` 校验会话 ID。升级前创建的项目共享问题仍接受旧式回答参数。客户端重新发现工具后，对会话问题传入其所属 `session_id`。先落实决定，再标记 `applied`。
 - 用户明确要求沿用旧记录时，调用 `requirements.inherit(session_id, project_root, source_session_id, source_item_id, user_evidence)`。同一项目的有效要求或已回答问答会在目标会话生成一项要求，附来源会话、原条目编号和用户依据。沿用要求时保留原范围、关联任务与失效条件。复核仍需在目标会话重新做。没有旧编号时，可在原会话查找。迁移过的编号按 `workflow.bind_project` 返回的 `relocated_ids` 查找。
 - 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并执行相同检查。验收须提供明确的任务范围和用户依据。
@@ -143,3 +143,9 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 ## 尚未覆盖
 
 当前服务身份为 `lucid-workflow-coordination-poc`，用于可选预览。真实宿主注册、系统服务安装、宿主心跳、Agent 自动创建或唤醒、旧协议与其他 SDK、stdio、远程访问、身份认证、层级路径冲突、语义问题去重、生产迁移和灾难恢复均需另行验证。详细证据见 [mcp-validation.md](mcp-validation.md)。
+
+## 低成本维护
+
+完整校验随 `forest.validate` 返回最多三条 `stale_links`，仅提示活动知识中缺失的关联路径，不改变结构校验结果。先确认移动或删除，再按 ID 和当前版本更新。纯提交引用和被替代的记录不提示。重复提交相同内容仍校验版本，随后直接返回。
+
+源码和知识均未命中时，可用已有提交引用的标题辅助定位。仅当多个有效词共同指向唯一最佳文件时才补充路径，且不附带提交正文。无须为此新增提交记录。

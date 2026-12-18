@@ -737,7 +737,7 @@ def create_server(
         source_quote: str | None = None,
         expires_when: str | None = None,
     ) -> MutationResult:
-        """Save a requirement. Nonempty task_ids implies task scope if omitted. Task scope has a default expiration."""
+        """Save a requirement. Use result.revision for checkpoint. Nonempty task_ids implies task scope with default expiration."""
         if task_ids and scope is None:
             scope = "task"
         if task_ids and scope != "task":
@@ -837,18 +837,28 @@ def create_server(
         with history_lock:
             return task_history(root, session_id, task_id)
 
-    def knowledge_guidance(report: dict[str, Any]) -> ReportResult:
+    def knowledge_guidance(report: dict[str, Any], *, compact: bool = False) -> ReportResult:
         guidance = {}
         if report.get("first_tests"):
             guidance["first_tests"] = report["first_tests"]
-            guidance["test_hint"] = "首轮只运行 first_tests 和新增用例，再按影响范围和验收要求扩测。"
+            hint = "按行段局部读，先测指定及新增用例。"
+            if report.get("test_ranges"):
+                hint += "test_ranges 对应首个测试文件。"
+            if any(path.endswith(".py") for path in report["first_tests"]):
+                hint += "pytest 用 --tb=short。"
+            guidance["test_hint"] = hint
         if hits := report.get("knowledge"):
-            hint = "完整条目无需重读。直接核对源码，避免重复搜索文档。" if any(not hit["truncated"] for hit in hits) else ""
+            hint = "完整条目无需重读。" if any(not hit["truncated"] for hit in hits) else ""
             if any(hit["truncated"] for hit in hits):
                 hint += "截断条目用 knowledge.read(entry_id=…) 补全。"
             if "knowledge_next" in report:
                 hint += "仍有下一页。"
             guidance["knowledge_hint"] = hint
+            if compact:
+                report["knowledge"] = [
+                    {k: v for k, v in hit.items() if k not in ("path", "line", "match") and not (k == "truncated" and v is False)}
+                    for hit in hits
+                ]
         return {"report": {**guidance, **report}}
 
     @server.tool(name="forest.locate", structured_output=True)
@@ -857,14 +867,14 @@ def create_server(
         task: str,
         keywords: list[str] | None = None,
         paths: list[str] | None = None,
-        max_results: int = 10,
+        max_results: int | None = None,
         no_cache: bool = False,
         knowledge_limit: int = 3,
         knowledge_offset: int = 0,
         session_id: str = "", task_id: str = "",
         details: bool = False,
     ) -> ReportResult:
-        """Locate related terms together. Start with first_tests. Pass session_id and task_id for deduplication, knowledge_limit=0 for code only, details=true for diagnostics."""
+        """Skip if code, tests and rules are known. One main location, optional alternative_paths. Set max_results to expand. Start with first_tests. Pass session_id and task_id for deduplication, knowledge_limit=0 for code only."""
         root = project_path(project_root)
         cache_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
         cache_path = state_directory / "cache" / f"{cache_key}.sqlite"
@@ -883,7 +893,7 @@ def create_server(
                 prune_cache(cache_path.parent, time.time())
         if not details:
             # Keep actionable paths, evidence and warnings. Omit echoed input and routine diagnostics.
-            for key in ("task", "keywords", "cache", "schema_version", "limitations"):
+            for key in ("task", "keywords", "cache", "schema_version", "limitations", "navigation"):
                 report.pop(key)
             report["scan"] = {key: report["scan"][key] for key in (
                 "truncated", "skipped_large_files", "skipped_binary_files", "omitted_candidates",
@@ -892,8 +902,11 @@ def create_server(
             if report.get("first_tests"):
                 report.pop("related_tests", None)
             for item in report["locations"] + report.get("related_tests", []):
-                del item["score"], item["matches"]
-        return knowledge_guidance(report)
+                del item["score"], item["matches"], item["reasons"]
+                lines = item.pop("lines")
+                if lines and not item.get("definitions"):
+                    item["lines"] = [row["line"] for row in lines]
+        return knowledge_guidance(report, compact=not details)
 
     @server.tool(name="forest.locate_readonly", annotations=READ_ONLY, structured_output=True)
     def locate_readonly(
@@ -901,13 +914,13 @@ def create_server(
         task: str,
         keywords: list[str] | None = None,
         paths: list[str] | None = None,
-        max_results: int = 10,
+        max_results: int | None = None,
         knowledge_limit: int = 3,
         knowledge_offset: int = 0,
         session_id: str = "", task_id: str = "",
         details: bool = False,
     ) -> ReportResult:
-        """Locate related terms together without disk cache. Start with first_tests. Pass session_id and task_id for deduplication, details=true for diagnostics. Page with knowledge_next."""
+        """Skip if code, tests and rules are known. Locate without disk cache. Set max_results to expand beyond the top result. Start with first_tests. Pass session_id and task_id for deduplication, details=true for diagnostics."""
         return locate(project_root, task, keywords, paths, max_results, no_cache=True,
                       knowledge_limit=knowledge_limit, knowledge_offset=knowledge_offset,
                       session_id=session_id, task_id=task_id, details=details)
@@ -942,17 +955,20 @@ def create_server(
     def write_knowledge(
         project_root: str, kind: str, title: str, content: str, topic: str = "",
         related_paths: list[str] | None = None, entry_id: str = "", revision: str = "",
-        supersedes: str = "",
+        supersedes: str = "", keep_reference: bool = False,
     ) -> ReportResult:
-        """Save context, spec, scenario, adr, architecture, glossary or runbook. Topic defaults to common path.
-        Pass ID and revision for edits, supersedes for a new ADR. Never copy private session data."""
+        """Save durable context, spec, scenario, adr, architecture, glossary or runbook. Omit Git logs and private data.
+        Path-only context returns skipped unless keep_reference=true.
+        Pass ID and revision for edits, supersedes for a new ADR."""
         root = knowledge_root(project_root)
         lock = state_directory / "knowledge" / hashlib.sha256(str(root).encode()).hexdigest()
         try:
             row = forest_knowledge.upsert(
                 root, lock, kind, title, content, topic=topic, related_paths=related_paths,
-                entry_id=entry_id, revision=revision, supersedes=supersedes,
+                entry_id=entry_id, revision=revision, supersedes=supersedes, keep_reference=keep_reference,
             )
+            if "skipped" in row:
+                return {"report": row}
             return {"report": {name: row[name] for name in ("id", "revision", "line", "path")}}
         except (ValueError, OSError) as exc:
             raise ToolError(f"knowledge_invalid: {exc}") from exc

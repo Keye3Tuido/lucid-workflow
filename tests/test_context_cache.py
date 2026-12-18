@@ -58,6 +58,31 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(second["scan"]["source_reads"], 0)
         self.assertEqual(second["locations"][0]["path"], "src/worker.py")
 
+    def test_warm_cache_retains_scan_warnings(self):
+        (self.root / "src/binary").write_bytes(b"\0")
+        for options, field in [({}, "skipped_binary_files"), ({"max_file_bytes": 2}, "skipped_large_files"),
+                               ({"max_total_bytes": 1}, "truncated")]:
+            first = find_context(self.root, "needle", **options)
+            again = find_context(self.root, "needle", **options)
+            self.assertEqual(again["cache"]["status"], "hit")
+            self.assertTrue(first["scan"][field])
+            self.assertEqual(first["scan"][field], again["scan"][field])
+
+    def test_extension_preserves_warnings_without_scanning_old_scopes_again(self):
+        self.write_info("src", "工作", metadata={"boundary": "业务"})
+        (self.root / "src/binary").write_bytes(b"\0")
+        (self.root / "other").mkdir()
+        (self.root / "other/extra.py").write_text("lookup_token")
+        self.write_info("other", "其他")
+        first = find_context(self.root, "worker")
+        extended = find_context(self.root, "lookup_token")
+        again = find_context(self.root, "lookup_token")
+        self.assertEqual(extended["cache"]["status"], "extended")
+        self.assertEqual(again["scan"]["source_reads"], 0)
+        self.assertEqual(again["locations"][0]["path"], "other/extra.py")
+        for result in (first, extended, again):
+            self.assertEqual(result["scan"]["skipped_binary_files"], 1)
+
     def test_source_change_rebuilds_cache(self):
         find_context(self.root, "工作", keywords=["worker"])
         (self.root / "src" / "worker.py").write_text("def worker():\n    return 'new_needle'\n", encoding="utf-8")

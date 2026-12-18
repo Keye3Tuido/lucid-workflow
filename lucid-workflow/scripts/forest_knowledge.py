@@ -34,6 +34,16 @@ INTENT = {
     "scenario": re.compile(r"场景|复现|\bscenarios?\b"),
 }
 HEADER = re.compile(r"^<!-- lucid:(.+) -->\n## ([^\n]+)\n", re.M)
+REVISION_PREFIX = re.compile(r"^(?:(?:commit|提交)[:：]?\s*)?[0-9a-f]{7,64}\s+", re.I)
+HISTORY_QUERY = re.compile(r"追溯|变更历史|提交记录|(?:最近|上次)(?:的)?(?:变更|修改|提交)|\b(?:git log|history|last change)\b", re.I)
+
+
+def _reference_only(kind: str, content: str, paths: list[str]) -> bool:
+    """Require an exact path match. A citation followed by an explanation is durable."""
+    if kind != "context" or not paths:
+        return False
+    body = REVISION_PREFIX.sub("", content.strip(), count=1)
+    return sorted(body.split("\n")) == sorted(paths)
 
 
 def _relative(name: str) -> str:
@@ -61,6 +71,13 @@ def _check_entry(data: dict) -> None:
         raise ValueError("只有 ADR 可以替代历史决策")
 
 
+def _unique_fields(pairs: list[tuple]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("知识记录元数据含重复字段")
+    return fields
+
+
 def _parse(text: str, path: str) -> list[dict]:
     headers = list(HEADER.finditer(text))
     if not headers or headers[0].start() or text.count(MARKER) != len(headers):
@@ -70,7 +87,7 @@ def _parse(text: str, path: str) -> list[dict]:
         end = headers[i + 1].start() if i + 1 < len(headers) else len(text)
         body = text[match.end():end].strip("\n")
         title = match[2]
-        meta = json.loads(match[1])
+        meta = json.loads(match[1], object_pairs_hook=_unique_fields)
         if (not isinstance(meta, dict) or set(meta) - {"id", "kind", "related_paths", "supersedes"}
                 or not title.strip() or not body.strip()):
             raise ValueError(f"{path} 知识记录格式错误")
@@ -125,6 +142,8 @@ class Index:
         self.replaced = {}
         self.paths = defaultdict(set)
         self.words = defaultdict(set)
+        self.titles = defaultdict(set)
+        self.references = set()
         for signature in signatures:
             text, entries, terms = _document(root, signature)
             self.files[Path(signature[0])] = (text, entries)
@@ -133,6 +152,9 @@ class Index:
                 if key in self.rows:
                     raise ValueError(f"重复知识 ID {key}")
                 self.rows[key] = row
+                if _reference_only(row["kind"], row["content"], row.get("related_paths", [])):
+                    self.references.add(key)
+                self.titles[row["title"].casefold()].add(key)
                 if "supersedes" in row:
                     old = row["supersedes"]
                     if old in self.replaced:
@@ -199,7 +221,7 @@ def _destination(catalog: Index, folder: Path, kind: str, key: str, size: int) -
 
 def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
            topic: str = "", related_paths: list[str] | None = None, entry_id: str = "",
-           revision: str = "", supersedes: str = "") -> dict:
+           revision: str = "", supersedes: str = "", keep_reference: bool = False) -> dict:
     if kind not in KINDS or not title.strip() or not content.strip() or "\n" in title or "\r" in title:
         raise ValueError("需要有效类型、单行标题和非空正文")
     if MARKER in title or MARKER in content:
@@ -210,6 +232,9 @@ def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
         raise ValueError("标题最多 120 字")
     if topic:
         _relative(topic)
+    paths = sorted(set(_relative(p) for p in related_paths or []))
+    if not entry_id and not revision and not supersedes and not keep_reference and _reference_only(kind, content, paths):
+        return {"skipped": "reference_only"}
     with file_lock(lock):
         catalog = index(root)
         old = catalog.rows.get(entry_id)
@@ -219,9 +244,13 @@ def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
             raise ValueError("revision 需要 entry_id")
         if old and (kind != old["kind"] or kind == "adr" or topic or supersedes):
             raise ValueError("更新保留类型与位置，ADR 请新增替代记录")
-        if related_paths is None:
-            related_paths = old.get("related_paths", []) if old else []
-        paths = sorted(set(_relative(p) for p in related_paths))
+        if old:
+            if related_paths is None:
+                paths = old.get("related_paths", [])
+            if not keep_reference and _reference_only(kind, content, paths):
+                return {"skipped": "reference_only"}
+            if (title, content, paths) == (old["title"], old["content"], old.get("related_paths", [])):
+                return dict(old)
         if not topic and paths:
             parents = [p if (root / p).is_dir() else str(PurePosixPath(p).parent) for p in paths]
             topic = os.path.commonpath(parents).replace("\\", "/")
@@ -273,7 +302,10 @@ def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
         return next(row for row in parsed if row["id"] == key)
 
 
-COSMETIC = re.compile(r"^(?:仅|只|单纯)?(?:修复|修改|修正|调整)?(?:拼写|格式化|缩进|错别字)|^(?:fix typos?|format only)\b", re.I)
+COSMETIC = re.compile(
+    r"(?:(?:仅|只|单纯)?(?:修复|修改|修正|调整)?(?:拼写|格式化|缩进|错别字)"
+    r"|(?:仅|只|单纯)(?:修复|修改|修正|调整).+的(?:拼写|缩进|错别字)"
+    r"|fix typos?|format only)[。.!！]?", re.I)
 
 
 class DeliveryHistory:
@@ -311,30 +343,45 @@ class DeliveryHistory:
 
 def search(root: Path, task: str, keywords: list[str], anchors: list[str], locations: list[dict],
            limit: int = 3, offset: int = 0, kind: str = "", history: DeliveryHistory | None = None,
-           source_hints: set[str] | None = None) -> dict:
+           source_hints: set[str] | None = None, *, automatic: bool = False) -> dict:
     """Rank matching entries, never inject the entire document or its ancestors."""
     if kind and kind not in KINDS:
         raise ValueError("未知的知识类型")
     if not 0 <= limit <= 10 or offset < 0:
         raise ValueError("知识条数应为 0 到 10，偏移量不能为负")
-    if not limit or COSMETIC.search(task.strip()) or not (root / ROOT).exists():
+    if not limit or COSMETIC.fullmatch(task.strip()):
         return {}
     try:
         catalog = index(root)
     except (OSError, ValueError) as exc:
         return {"knowledge_error": str(exc)}
+    if not catalog.rows:
+        return {}
     query = " ".join([task, *keywords]).casefold()
     preferred = {name for name, pattern in INTENT.items() if pattern.search(query)}
+    want_history = not automatic or bool(HISTORY_QUERY.search(task))
     explicit = {m[0] for m in ID.finditer(query)}
     terms = _terms(query)
-    matches = defaultdict(int)
+    matches = defaultdict(set)
+    exact_titles = catalog.titles.get(task.strip().casefold(), ())
+    for key in exact_titles:
+        matches[key] = set()
     for term in terms:
         for key in catalog.words.get(term, ()):
-            matches[key] += 1
+            matches[key].add(term)
     linked = {}
     inherited_context = set()
     sources = [item["path"] for item in locations[:3] if item["role"] == "source"]
     primary = set(anchors or sources[:1])
+    # A matching title may identify the source even when a test ranks first.
+    if automatic and not anchors and not explicit:
+        for key in matches:
+            if key in catalog.replaced or key in catalog.references:
+                continue
+            row = catalog.rows[key]
+            title = row["title"].casefold()
+            if len(title) >= 2 and title in query:
+                primary.update(row.get("related_paths", []))
     for path in anchors + sources:
         for depth, part in enumerate([path, *(str(p) for p in PurePosixPath(path).parents)]):
             for key in catalog.paths.get(part, ()):
@@ -349,6 +396,8 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
     ranked = []
     match = {}
     fallback = []
+    reference_paths = set()
+    history_scores = {}
     matched_topic = False
     candidates = explicit if explicit else matches.keys() | linked.keys()
     for key in candidates:
@@ -360,10 +409,39 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
         if kind and row["kind"] != kind:
             continue
         title = row["title"].casefold()
-        exact = len(title) >= 2 and title in query
-        shared = matches[key]
-        title_hits = len(_terms(title) & terms)
-        strong = exact or shared >= 2 or (title_hits and len(terms) == 1)
+        exact = key in exact_titles or (len(title) >= 2 and title in query)
+        if key in catalog.references and not (want_history or key in explicit or key in exact_titles):
+            # A whole topic can still locate code without returning the old Git citation.
+            if not anchors and len(title) >= 4 and title in task.casefold():
+                reference_paths.update(row["related_paths"])
+            elif not anchors and not locations and not explicit:
+                # Use existing titles as a last resort. Never inject commit bodies.
+                overlap = (_terms(title) & terms) - {"开发", "合并", "新增", "优化", "bug", "feat"}
+                if len(overlap) >= 2:
+                    for path in row["related_paths"]:
+                        history_scores[path] = max(history_scores.get(path, 0), len(overlap))
+            continue
+        shared = len(matches[key])
+        hits = _terms(title) & terms
+        title_hits = len(hits)
+        # Two overlapping Chinese bigrams in prose can describe just one fragment.
+        if automatic and not title_hits and shared == 2:
+            a, b = matches[key]
+            if not a.isascii() and not b.isascii():
+                for left, right in ((a, b), (b, a)):
+                    fragment = left + right[1:]
+                    if left[-1] == right[0] and fragment in query and fragment in row["content"]:
+                        shared = 1
+        direct = not primary.isdisjoint(row.get("related_paths", []))
+        # A lone title fragment must identify a single active topic, even across bodies.
+        distinct = (automatic and direct and shared == 1 and title_hits and
+                    all(other == key or other in catalog.replaced or other in catalog.references
+                        for other in catalog.words[next(iter(hits))]))
+        strong = exact or shared >= 2 or (title_hits and len(terms) == 1) or distinct
+        # Incidental overlap across modules is weak evidence for injecting background.
+        if (not want_history and row["kind"] == "context" and key not in linked and not exact
+                and key not in explicit and shared * 2 <= len(terms)):
+            continue
         if strong or key in explicit:
             matched_topic = True
         match[key] = ("id" if key in explicit else "title" if exact else "terms" if strong
@@ -372,7 +450,7 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
             # A symbol-only lookup can still identify one unambiguous topic.
             # Do not fill spare slots with unrelated notes on the same file.
             if (key in linked and (kind or row["kind"] not in {"glossary", "runbook"})
-                    and primary.intersection(row.get("related_paths", []))):
+                    and direct):
                 fallback.append(key)
             continue
         score = (1000 * (key in explicit) + 180 * exact + linked.get(key, 0)
@@ -381,19 +459,26 @@ def search(root: Path, task: str, keywords: list[str], anchors: list[str], locat
     if not matched_topic and fallback:
         if len({catalog.rows[key]["title"].casefold() for key in fallback}) == 1:
             ranked.extend((-linked[key], key) for key in fallback)
+    if source_hints is not None and not ranked and len(reference_paths) <= limit:
+        if not reference_paths and history_scores:
+            best = max(history_scores.values())
+            winners = [path for path, score in history_scores.items() if score == best]
+            if len(winners) == 1:
+                reference_paths.update(winners)
+        source_hints.update(reference_paths)
     if not ranked:
         return {}
     ranked.sort()
-    # Only direct topic hits can promote code. Delivery history suppresses text, not navigation.
-    if source_hints is not None and not anchors:
-        for _, key in ranked[offset:offset + limit]:
-            if match[key] in {"id", "title"}:
-                source_hints.update(catalog.rows[key].get("related_paths", ()))
     if history is not None:
         page, next_offset = history.page(ranked, catalog.rows, offset, limit, explicit)
     else:
         page = [key for _, key in ranked[offset:offset + limit]]
         next_offset = offset + limit if offset + limit < len(ranked) else None
+    # Follow the delivered page. If everything was already read, retain its navigation.
+    if source_hints is not None and not anchors:
+        for key in page or [key for _, key in ranked[offset:offset + limit]]:
+            if match[key] in {"id", "title"}:
+                source_hints.update(catalog.rows[key].get("related_paths", ()))
     if not page:
         return {}
     output = []

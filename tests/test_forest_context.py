@@ -57,6 +57,53 @@ class ContextTests(unittest.TestCase):
         target = self.root / ".doc-forest" / relative / "info.yml"
         self.write_yaml(target, data)
 
+    def test_qualified_symbols_find_definitions_in_natural_requests(self):
+        self.build_project()
+        (self.root / "src/checker.py").write_text(
+            "class JobQueue:\n    def dispatch(self): pass\n\ndef _safe_key(): pass\n"
+        )
+        (self.root / "src/unrelated.py").write_text("raise ValueError('limit')\n")
+        for cached in (False, True):
+            for query in ("给JobQueue.dispatch() 增加 limit，非法值抛 ValueError", "扩展 checker._safe_key"):
+                result = find_context(self.root, query, use_cache=cached, max_results=1)
+                self.assertEqual(result["locations"][0]["path"], "src/checker.py")
+        explicit = find_context(self.root, query, keywords=["unrelated"], use_cache=False)
+        self.assertEqual(explicit["keywords"], ["unrelated"])
+
+    def test_compact_definition_lines_beat_incidental_matches(self):
+        self.build_project()
+        source = self.root / "src/checker.py"
+        source.write_text("name = 0\n" * 15 + "async def check_forest(name):\n    return name\n")
+        for cached in (False, True):
+            report = find_context(self.root, "check_forest name", use_cache=cached, max_results=None)
+            self.assertEqual(report["locations"][0]["definitions"], {"check_forest": [[16, 17]]})
+            self.assertEqual(report["first_tests"], ["tests/test_checker.py"])
+            self.assertEqual(report["test_ranges"], [[1, 2]])
+
+    def test_ranges_use_real_python_nodes_and_include_decorators(self):
+        self.build_project()
+        source = self.root / "src/checker.py"
+        source.write_text('"""\ndef DoWork(): ...\n"""\n@decorator\nasync def DoWork(\n    x=True\n):\n    return x\n')
+        for cached in (False, True, True):
+            r = find_context(self.root, "修改 src/checker.py 的 DoWork", use_cache=cached, max_results=None)
+            self.assertEqual(r["locations"][0]["definitions"], {"DoWork": [[4, 8]]})
+            self.assertEqual(r["scan"]["source_reads"], 1)
+        source.write_text("def DoWork(:\n")
+        r = find_context(self.root, "DoWork", use_cache=False, max_results=None)
+        self.assertNotIn("definitions", r["locations"][0])
+        self.assertTrue(r["locations"][0]["lines"])
+
+    def test_known_file_without_cache_reads_only_target_when_test_is_named(self):
+        self.build_project()
+        report = find_context(self.root, "check_forest", anchors=["src/checker.py"],
+                              use_cache=False, max_results=None)
+        self.assertEqual(report["scan"]["source_reads"], 1)
+        self.assertEqual(report["first_tests"], ["tests/test_checker.py"])
+        self.assertEqual(report["locations"][0]["path"], "src/checker.py")
+        full = find_context(self.root, "check_forest", anchors=["src/checker.py"],
+                            use_cache=False, max_results=4)
+        self.assertGreater(full["scan"]["source_reads"], 1)
+
     def build_project(self):
         (self.root / "src").mkdir()
         (self.root / "tests").mkdir()
@@ -102,6 +149,22 @@ class ContextTests(unittest.TestCase):
         self.assertEqual(find_context(self.root, "check_forest", **options)["first_tests"],
                          ["tests/validation_test.py"])
         self.assertFalse(find_context(self.root, "structure", **options).get("first_tests"))
+
+    def test_sibling_suffix_test_is_not_a_source(self):
+        self.build_project()
+        (self.root / "src/unrelated_test.py").write_text("other()")
+        for cached in (False, True):
+            result = find_context(self.root, "other", anchors=["src/unrelated.py"], use_cache=cached)
+            self.assertEqual(result["first_tests"], ["src/unrelated_test.py"])
+            item = next(x for x in result["locations"] if x["path"].endswith("_test.py"))
+            self.assertEqual(item["role"], "test")
+
+    def test_test_filename_alone_does_not_establish_shared_symbol(self):
+        self.build_project()
+        (self.root / "tests/test_checker.py").unlink()
+        (self.root / "tests/test_check_forest.py").write_text("structure")
+        report = find_context(self.root, "check_forest structure", anchors=["src/checker.py"])
+        self.assertFalse(report["first_tests"])
 
     def test_generated_audit_and_lock_files_are_not_scanned(self):
         self.build_project()

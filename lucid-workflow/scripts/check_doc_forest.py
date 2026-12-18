@@ -388,12 +388,26 @@ class ForestChecker:
                     if not (current_path / name).is_symlink() and not (relative == "." and name == ".doc-forest")
                 ]
         self.check_mirror_files()
+        stale = []
         if not self.requested_paths or any(
             path == forest_knowledge.ROOT or path.startswith(forest_knowledge.ROOT + "/")
             for path in self.requested_paths
         ):
             try:
-                forest_knowledge.index(self.root)
+                catalog = forest_knowledge.index(self.root)
+                for path, keys in catalog.paths.items():
+                    active = keys - catalog.references - catalog.replaced.keys()
+                    if not active or self.is_excluded(path):
+                        continue
+                    target = self.source_path(path)
+                    try:
+                        missing = target.resolve() == target and not target.exists()
+                    except (OSError, RuntimeError):
+                        continue
+                    if missing:
+                        stale.append({"path": path, "entry_id": min(active)})
+                        if len(stale) == 3:
+                            break
             except (ValueError, OSError) as exc:
                 self.add("invalid_knowledge", forest_knowledge.ROOT, str(exc))
         self.findings.sort(key=lambda item: (item["path"], item["code"], item["message"]))
@@ -403,6 +417,7 @@ class ForestChecker:
             "scope": "partial" if self.requested_paths else "full",
             "valid": not self.findings,
             "checked_directories": sorted(self.checked),
+            **({"stale_links": stale} if stale else {}),
             "findings": self.findings,
             "summary": {"error_count": len(self.findings)},
         }

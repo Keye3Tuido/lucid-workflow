@@ -2,7 +2,7 @@
 
 ## 恢复、提问与复核
 
-- MCP 按 [MCP 接入与工具](mcp-service.md) 操作。旧服务只有 `workflow.bootstrap` 时沿用。只读恢复返回空 `revision` 表示尚无要求。首次要求用 `requirements.upsert` 登记。首次只需空复核时，可以提交 `project_root` 与空 `requirement_results`。已登记会话使用取证时的 `revision`。先核对别名和冲突再按编号工作。尚未接入 MCP 时说明一次，已有 CLI 项目继续走 CLI。读不到状态时报告缺口，状态文件留在项目外。
+- MCP 按 [MCP 接入与工具](mcp-service.md) 操作。旧服务只有 `workflow.bootstrap` 时沿用。只读恢复返回空 `revision` 表示尚无要求。用 `requirements.upsert` 登记要求，保存回执 `result.revision` 供本次复核使用。已掌握全部要求时无需为取版本重读。首次只需空复核时，可以提交 `project_root` 与空 `requirement_results`。已登记会话使用取证时的 `revision`。先核对别名和冲突再按编号工作。尚未接入 MCP 时说明一次，已有 CLI 项目继续走 CLI。读不到状态时报告缺口，状态文件留在项目外。
 - CLI 按 [会话路径](paths.md#会话目录) 和 [状态脚本命令](yaml-schemas.md#6-状态脚本命令) 恢复。核对会话 ID、项目根目录与开放问题。项目任务以完整 `.todos.yml` 为准。
 - 修改要求沿用原 ID，取消或到期时移除。临时要求写明失效条件，建议经用户采纳后记录。要求或决定只有在用户明确要求时才跨会话继承，保留来源并重新验证。
 - 提问记录 `decision` 或 `context`、原因、必要上下文与相关要求 ID。MCP 用 `questions.ask`、`questions.answer`、`questions.apply`，传当前会话 ID。CLI 使用 `scripts/session_questions.py` 对应命令。部分回复先记录原话并核对已明确事项。问题状态按整条记录更新，将未决任务编号和原问题编号转入同会话的开放问题，核对已保存后再将原决定标为已落实。
@@ -58,11 +58,11 @@
 
 ## 森林与异常
 
-- 已接入森林的 MCP 项目按任务读取相关知识。认领后定位或检索时同时传当前 `session_id` 和 `task_id`，同一任务复用这对参数。长期约束、行为、架构、术语或操作流程变化时核对命中条目，仅在确有变化时用 `knowledge.upsert` 保存已确认、适合共享的结论。规则见[项目知识](content-guidance.md#项目知识)。保留 `.doc-forest/.doc-forest/`，切勿作为残留镜像清理。
+- 已接入森林的 MCP 项目按任务读取相关知识。认领后定位或检索时同时传当前 `session_id` 和 `task_id`，同一任务复用这对参数。长期约束、行为、架构、术语或操作流程变化时核对命中条目，只用 `knowledge.upsert` 保存已确认、可复用的变化。提交号、改动清单和能从源码直接恢复的细节不发起写入。规则见[项目知识](content-guidance.md#项目知识)。保留 `.doc-forest/.doc-forest/`，切勿作为残留镜像清理。
 
 - 已接入森林的项目在本轮首次写入之前及完成之后各检查一次。配置的 `write_check.excluded_paths` 不重复触发。只读对话按需检查，未接入时直接定位源码。
 - 结构检查用 `python3 scripts/check_doc_forest.py --root <项目根目录>`。局部检查加 `--path <项目相对路径>`，机器读取可加 `--format json`。退出码 0 为通过，1 为结构问题，2 为配置或运行错误。
-- 同一改动的文件名、标识和领域词合并到一个 `task`，定位充分就停止。MCP 优先用 `forest.locate_readonly`，确需持久化缓存才用 `forest.locate`。CLI 用 `python3 scripts/forest_context.py --root <项目根目录> --task <需求> --keyword <关键词> --max-results 10`，可加已知 `--path` 或 `--no-cache`。直接使用完整条目并核对源码，截断时按 ID 补读。先跑 `first_tests` 与新增用例，再按影响范围和验收要求扩测。局部架构用 `python3 scripts/forest_architecture.py --root <项目根目录> --path <模块路径>`。缓存及范围见 [路径说明](paths.md) 和 [YAML 规范](yaml-schemas.md)。
+- 已知源码、测试和相关规则时跳过定位。否则把同一改动的文件名、标识和领域词合并到一个 `task`，定位充分就停止。MCP 优先把原需求传给 `forest.locate_readonly`，默认只展开首项。已知文件用 `paths` 指定，优先按 `definitions` 或 `lines` 局部读取。线索不足时先看 `alternative_paths`，需要更多行号再增大 `max_results`。确需持久化缓存才用 `forest.locate`。CLI 用 `python3 scripts/forest_context.py --root <项目根目录> --task <需求> --keyword <关键词> --max-results 10`，可加已知 `--path` 或 `--no-cache`。直接使用完整条目并核对源码，截断时按 ID 补读。先跑 `first_tests` 与新增用例，再按影响范围和验收要求扩测。pytest 先用 `--tb=short`，证据不足再查看具体失败用例的完整堆栈。局部架构用 `python3 scripts/forest_architecture.py --root <项目根目录> --path <模块路径>`。缓存及范围见 [路径说明](paths.md) 和 [YAML 规范](yaml-schemas.md)。
 - 森林、YAML 或复核出错时先集中汇报问题、影响和拟修复范围。依据明确的随即修复并复跑。源目录确已删除时清理残留镜像和父级条目。状态损坏时优先原有入口，只有可信副本或能唯一还原时才手动恢复，仍需锁定和原子写入。只读要求下仅报告，无法核实的数据或授权留给用户决定。
 - 源码镜像每层仅存 `info.yml`。有效直接目录完整列出，父级只维护名称。按需要展开或折叠，忽略和允许范围按配置处理。保持结构和当前源码语义一致，详见 [内容维护指南](content-guidance.md)。
 

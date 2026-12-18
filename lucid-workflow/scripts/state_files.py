@@ -515,10 +515,10 @@ def initialize_todos(arguments: argparse.Namespace) -> dict[str, Any]:
 def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
     def operation(data: Any) -> Any:
         require_session(data, arguments.session_id, arguments.project_root)
+        normalize_development_requirements(data)
         if arguments.id is None:
             if not nonempty_string(arguments.text):
                 raise StateError("新增要求必须提供 --text")
-            normalize_development_requirements(data)
             number = data["next_requirement_number"]
             requirement_id = f"REQ-{number:03d}"
             requirement = {"id": requirement_id, "text": arguments.text}
@@ -538,7 +538,7 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
                 fields = {key: value for key, value in requirement.items() if key != "id"}
                 for item in data["requirements"]:
                     if {key: value for key, value in item.items() if key != "id"} == fields:
-                        return {"id": item["id"]}
+                        return {"id": item["id"], "revision": requirements_revision(data)}
             data["next_requirement_number"] = number + 1
             data["requirements"].append(requirement)
         else:
@@ -585,9 +585,9 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
                 if default_expiration:
                     requirement["expires_when"] = default_expiration
             if requirement == previous:
-                return {"id": requirement_id}
+                return {"id": requirement_id, "revision": requirements_revision(data)}
         mark_requirements_changed(data)
-        return {"id": requirement_id}
+        return {"id": requirement_id, "revision": requirements_revision(data)}
 
     return mutate(arguments.file, "requirements", operation, arguments)
 

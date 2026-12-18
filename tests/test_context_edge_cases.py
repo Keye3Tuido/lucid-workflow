@@ -57,6 +57,17 @@ class EdgeCaseTests(unittest.TestCase):
         report = find_context(self.root, "特殊字符", keywords=['"%'])
         self.assertEqual(report["locations"][0]["path"], "src/special.py")
 
+    def test_atomic_replacement_with_preserved_mtime_rebuilds(self):
+        source = self.add_source("worker.py", "before")
+        stamp = source.stat().st_mtime_ns
+        find_context(self.root, "before")
+        replacement = self.root.parent / "replacement"
+        replacement.write_text("after!")
+        os.utime(replacement, ns=(stamp, stamp))
+        replacement.replace(source)
+        report = find_context(self.root, "after")
+        self.assertEqual([row["path"] for row in report["locations"]], ["src/worker.py"])
+
     def test_short_unicode_and_ascii_casefold(self):
         self.add_source("restore.py", "恢复购买\nRestorePurchases\n")
         report = find_context(self.root, "恢复", keywords=["恢复", "restorepurchases"])

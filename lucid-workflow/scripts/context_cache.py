@@ -14,7 +14,7 @@ from typing import Any, Callable
 from yaml_common import file_lock
 
 
-CACHE_VERSION = "4"
+CACHE_VERSION = "6"
 
 
 class ContextCache:
@@ -53,9 +53,13 @@ class ContextCache:
                 self.content_prefixes.update(self.read_scopes())
                 signature = self.signature()
                 self.build(signature)
+            else:
+                self.ensure_scopes(self.content_prefixes)
         self.connection = sqlite3.connect(f"file:{cache_path}?mode=ro", uri=True)
         self.connection.row_factory = sqlite3.Row
-        self.ensure_scopes(self.content_prefixes)
+
+    def scan_summary(self) -> str:
+        return json.dumps([self.skipped_large, self.skipped_binary, self.truncated])
 
     def signature(self) -> str:
         records = []
@@ -63,7 +67,7 @@ class ContextCache:
         def add(relative: str, path: Path, kind: str = "file") -> None:
             try:
                 stat = path.stat()
-                records.append((kind, relative, stat.st_size, stat.st_mtime_ns))
+                records.append((kind, relative, stat.st_size, stat.st_mtime_ns, stat.st_ino, stat.st_ctime_ns))
             except OSError:
                 records.append((kind, relative, -1, -1))
 
@@ -100,11 +104,15 @@ class ContextCache:
             return False
         try:
             connection = sqlite3.connect(f"file:{self.cache_path}?mode=ro", uri=True)
-            row = connection.execute("SELECT value FROM meta WHERE key = 'signature'").fetchone()
-            version = connection.execute("SELECT value FROM meta WHERE key = 'version'").fetchone()
-            connection.close()
-            return bool(row and row[0] == signature and version and version[0] == CACHE_VERSION)
-        except sqlite3.DatabaseError:
+            try:
+                meta = dict(connection.execute("SELECT key, value FROM meta"))
+            finally:
+                connection.close()
+            if meta.get("signature") != signature or meta.get("version") != CACHE_VERSION:
+                return False
+            self.skipped_large, self.skipped_binary, self.truncated = json.loads(meta["scan"])
+            return True
+        except (sqlite3.DatabaseError, KeyError, ValueError, TypeError):
             return False
 
     def build(self, signature: str) -> None:
@@ -156,7 +164,7 @@ class ContextCache:
             )
             connection.executemany(
                 "INSERT INTO meta VALUES (?, ?)",
-                [("signature", signature), ("version", CACHE_VERSION)],
+                [("signature", signature), ("version", CACHE_VERSION), ("scan", self.scan_summary())],
             )
             connection.commit()
             connection.close()
@@ -188,38 +196,29 @@ class ContextCache:
             return set()
 
     def ensure_scopes(self, prefixes: set[str]) -> None:
-        missing = set(prefixes) - self.read_scopes()
-        if not missing:
+        # Caller holds the cache lock. Preserve diagnostics for already indexed scopes.
+        covered = self.read_scopes()
+        missing = prefixes - covered
+        if not missing or "." in covered:
             return
-        self.connection.close()
-        with file_lock(self.cache_path):
-            connection = sqlite3.connect(self.cache_path)
-            connection.execute("PRAGMA journal_mode=DELETE")
-            try:
-                for prefix in sorted(missing):
-                    for relative, path, parent in self.files:
-                        if not self.in_scope(relative, {prefix}):
-                            continue
-                        content = self.read_text(path)
-                        directory_description, file_description = self.description(parent, path.name)
-                        connection.execute(
-                            "UPDATE files SET content = ? WHERE path = ?",
-                            (content, relative),
-                        )
-                    connection.execute("INSERT OR IGNORE INTO scopes VALUES (?)", (prefix,))
-                connection.commit()
-            finally:
-                connection.close()
+        connection = sqlite3.connect(self.cache_path)
+        try:
+            for relative, path, _ in self.files:
+                if self.in_scope(relative, missing) and not self.in_scope(relative, covered):
+                    connection.execute("UPDATE files SET content = ? WHERE path = ?",
+                                       (self.read_text(path), relative))
+            connection.executemany("INSERT INTO scopes VALUES (?)", [(p,) for p in sorted(missing)])
+            connection.execute("UPDATE meta SET value = ? WHERE key = 'scan'", (self.scan_summary(),))
+            connection.commit()
+        finally:
+            connection.close()
         self.status = "extended"
-        self.connection = sqlite3.connect(f"file:{self.cache_path}?mode=ro", uri=True)
-        self.connection.row_factory = sqlite3.Row
 
     @staticmethod
     def is_test(relative: str) -> bool:
-        from pathlib import PurePosixPath
-
-        path = PurePosixPath(relative)
-        return bool({"test", "tests"} & set(path.parts)) or path.name.startswith("test_")
+        parts = relative.split("/")
+        return ("test" in parts or "tests" in parts or parts[-1].startswith("test_")
+                or parts[-1].rsplit(".", 1)[0].endswith("_test"))
 
     def read_text(self, path: Path) -> str:
         size = path.stat().st_size
@@ -243,17 +242,23 @@ class ContextCache:
             return ""
         self.total_bytes += size
         self.source_reads += 1
-        # The cache only supplies keyword matches and line numbers.
-        return text.casefold()
+        return text
 
     def query(self, keywords: list[str], anchors: list[str]) -> list[dict[str, Any]]:
         self.connection.create_function("casefold", 1, lambda value: value.casefold())
         conditions = []
         parameters = []
         for keyword in keywords:
-            for column in ("casefold(path)", "file_description", "content"):
+            for column in ("casefold(path)", "file_description"):
                 conditions.append(f"instr({column}, ?) > 0")
                 parameters.append(keyword)
+        if keywords:
+            def content_match(text: str) -> bool:
+                folded = text.casefold()
+                return any(word in folded for word in keywords)
+
+            self.connection.create_function("content_match", 1, content_match)
+            conditions.append("content_match(content)")
         for anchor in anchors:
             conditions.append("path = ?")
             parameters.append(anchor)

@@ -40,6 +40,12 @@ class KnowledgeTests(unittest.TestCase):
     def locate(self, task, **options):
         return find_context(self.root, task, use_cache=False, **options)
 
+    def test_linked_title_beats_overlapping_body_fragments(self):
+        for title, body in [("必测节点", "缺失时逐项报错"), ("设备凭据", "仅查看现有报告")]:
+            self.add(title, body, kind="spec", related_paths=["order.py"])
+        result = self.locate("给 restore_order 增加节点校验，保留原有报告")
+        self.assertEqual([r["title"] for r in result["knowledge"]], ["必测节点"])
+
     def test_knowledge_points_to_source_before_limit_even_after_delivery(self):
         (self.root / "test_examples.py").write_text("min_cases = 1\n")
         self.add("归档数量", "必须为正数", related_paths=["order.py", "missing.py"])
@@ -65,6 +71,27 @@ class KnowledgeTests(unittest.TestCase):
         self.assertEqual(self.locate("回滚步骤")["locations"], [])
         self.assertEqual(self.locate("无关需求")["locations"], [])
 
+    def test_dedup_promotes_the_entry_actually_delivered(self):
+        (self.root / "refund.py").write_text("pass")
+        for name in ("order", "refund"):
+            self.add("交易回滚", name, related_paths=[name + ".py"])
+        history = knowledge.DeliveryHistory()
+        for _ in range(2):
+            report = self.locate("交易回滚", knowledge_history=history, knowledge_limit=1, max_results=1)
+            self.assertEqual(report["locations"][0]["path"], report["knowledge"][0]["content"] + ".py")
+
+    def test_typo_prefix_does_not_mask_a_second_request(self):
+        self.add("订单恢复", "恢复前核对流水")
+        self.assertIn("knowledge", self.locate("修改拼写并修复订单恢复"))
+        self.assertNotIn("knowledge", self.locate("仅修改订单恢复的拼写"))
+
+    def test_one_character_title_and_stop_word_can_be_located_by_id_or_title(self):
+        row = self.add("税", "新订单")
+        self.assertEqual(self.locate("税")["knowledge"][0]["id"], row["id"])
+        self.assertEqual(self.locate(row["id"])["knowledge"][0]["id"], row["id"])
+        term = self.add("用户", "账户持有人", kind="glossary")
+        self.assertEqual(self.locate("用户")["knowledge"][0]["id"], term["id"])
+
     def test_lazy_nested_tree_and_mirror_isolation(self):
         before = self.locate("restore_order")
         self.assertNotIn("knowledge", before)
@@ -83,6 +110,79 @@ class KnowledgeTests(unittest.TestCase):
         self.assertNotIn("knowledge", self.locate("仅修改拼写", anchors=["order.py"]))
         self.assertEqual(self.locate("支付中断")["knowledge"][0]["content"], "恢复订单")
         self.assertFalse((self.root / ".cache").exists())
+
+    def test_redundant_references_skip_before_disk_access(self):
+        with patch.object(knowledge, "index", side_effect=AssertionError("unnecessary index scan")):
+            for body in ("1234567 order.py", "commit abcdef123456\norder.py", "order.py"):
+                result = self.add("修改订单", body, "context", related_paths=["order.py"])
+                self.assertEqual(result, {"skipped": "reference_only"})
+        self.assertFalse(self.base.exists())
+        for kind, body in [("context", "abcdef1234 order.py\n重试前先查流水"),
+                           ("context", "abcdef1234 other.py"), ("spec", "1234567 order.py")]:
+            self.assertIn("id", self.add("订单", body, kind, related_paths=["order.py"]))
+
+    def test_old_references_remain_available_without_automatic_injection(self):
+        item = self.add("订单系统重构", "abcdef1234 order.py", "context",
+                        related_paths=["order.py"], keep_reference=True)
+        history = knowledge.DeliveryHistory()
+        self.assertNotIn("knowledge", self.locate("restore_order", knowledge_history=history))
+        self.assertNotIn("knowledge", self.locate("修复订单系统超时", anchors=["order.py"]))
+        navigation = self.locate("订单系统重构并统一接口")
+        self.assertNotIn("knowledge", navigation)
+        self.assertEqual(navigation["locations"][0]["path"], "order.py")
+        for query in ["订单系统重构", "追溯最近变更", item["id"]]:
+            found = self.locate(query, anchors=["order.py"], knowledge_history=knowledge.DeliveryHistory())
+            self.assertEqual(found["knowledge"][0]["id"], item["id"])
+        self.assertEqual(knowledge.read(self.root, item["id"])["content"], "abcdef1234 order.py")
+        self.assertTrue(knowledge.search(self.root, "订单系统", [], [], [])["knowledge"])
+        self.add("重试规则", "操作需要幂等", "spec", related_paths=["order.py"])
+        self.assertEqual([x["title"] for x in self.locate("restore_order")["knowledge"]], ["重试规则"])
+
+    def test_history_fallback_is_unique_and_yields_to_source_matches(self):
+        self.add("开发：订单系统重构", "abcdef1234 order.py", "context",
+                 related_paths=["order.py"], keep_reference=True)
+        found = self.locate("修复订单系统超时")
+        self.assertEqual(found["locations"][0]["path"], "order.py")
+        self.assertNotIn("knowledge", found)
+        (self.root / "worker.py").write_text("def handle_timeout(): pass\n")
+        self.assertEqual(self.locate("订单系统 handle_timeout")["locations"][0]["path"], "worker.py")
+        self.add("订单系统迁移", "abcdef1234 worker.py", "context",
+                 related_paths=["worker.py"], keep_reference=True)
+        self.assertEqual(self.locate("修复订单系统超时")["locations"], [])
+
+    def test_noop_edit_checks_revision_without_reparsing(self):
+        row = self.add("补发", "不能重复")
+        knowledge.index(self.root)
+        with patch.object(knowledge, "_parse", side_effect=AssertionError("parsed again")):
+            self.assertEqual(self.add("补发", "不能重复", entry_id=row["id"], revision=row["revision"]), row)
+            with self.assertRaisesRegex(ValueError, "revision_mismatch"):
+                self.add("补发", "不能重复", entry_id=row["id"], revision="stale")
+
+    def test_stale_links_are_bounded_advisories_and_ignore_commit_history(self):
+        self.add("提交", "abcdef1234 old.py", "context", related_paths=["old.py"], keep_reference=True)
+        current = self.add("补发", "不能重复", related_paths=["order.py", "removed.py"])
+        report = check_forest(self.root)
+        self.assertTrue(report["valid"], report)
+        self.assertEqual(report["stale_links"], [{"entry_id": current["id"], "path": "removed.py"}])
+        (self.root / "removed.py").touch()
+        self.assertNotIn("stale_links", check_forest(self.root))
+
+    def test_reference_does_not_overwrite_durable_context_or_bypass_revision(self):
+        row = self.add("订单规则", "必须幂等", "context", related_paths=["order.py"])
+        with self.assertRaisesRegex(ValueError, "revision_mismatch"):
+            self.add("订单", "aabbccd order.py", "context", entry_id=row["id"], revision="old")
+        result = self.add("订单", "aabbccd order.py", "context", entry_id=row["id"], revision=row["revision"])
+        self.assertEqual(result.get("skipped"), "reference_only")
+        self.assertEqual(knowledge.read(self.root, row["id"])["content"], "必须幂等")
+
+    def test_weak_background_does_not_fill_a_page_or_hide_shared_rules(self):
+        for i in range(12):
+            self.add(f"支付系统服务{i}", "外部接口需要签名", "context", related_paths=[f"other/{i}.py"])
+        self.add("回执幂等", "支付系统重试必须校验流水", "spec", related_paths=["order.py"])
+        report = self.locate("修复支付系统重试", anchors=["order.py"])
+        self.assertEqual([r["title"] for r in report["knowledge"]], ["回执幂等"])
+        self.assertNotIn("knowledge_next", report)
+        self.assertIn("knowledge", self.locate("支付系统服务1"))
 
     def test_rollover_move_read_and_edit_without_rewriting_neighbors(self):
         with patch.object(knowledge, "MAX_ENTRIES", 2):
@@ -146,6 +246,21 @@ class KnowledgeTests(unittest.TestCase):
         duplicate.write_bytes(path.read_bytes())
         self.assertFalse(check_forest(self.root)["valid"])
         self.assertIn("knowledge_error", self.locate("登录过期"))
+
+    def test_dangling_knowledge_root_is_an_error_even_on_search(self):
+        self.base.symlink_to(self.root.parent / "missing", target_is_directory=True)
+        self.assertIn("knowledge_error", self.locate("订单重试"))
+        self.assertFalse(check_forest(self.root)["valid"])
+
+    def test_invalid_duplicate_metadata_rejected_without_rewriting(self):
+        item = self.add("支付补偿", "核对订单")
+        path = self.root / item["path"]
+        malformed = path.read_text().replace('{"kind":', '{"kind":"spec","kind":')
+        path.write_text(malformed)
+        self.assertFalse(check_forest(self.root)["valid"])
+        with self.assertRaises(ValueError):
+            self.add("支付退款", "退款")
+        self.assertEqual(path.read_text(), malformed)
 
     def test_scope_priority_paging_and_skip(self):
         self.add("用户注册", "必须验证邮箱", related_paths=[".knowledge"])

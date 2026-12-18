@@ -428,7 +428,19 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             **flow, "revision": None, "requirement_results": [],
         }))["requirements_passed"])
         old = self.data(await self.call(0, "workflow.bootstrap_readonly", flow))["revision"]
-        self.data(await self.call(0, "requirements.upsert", {**session, "text": "运行回归"}))
+        request = {**session, "text": "运行回归"}
+        saved = self.data(await self.call(0, "requirements.upsert", request))["result"]
+        edit = {**request, "requirement_id": saved["id"]}
+        self.assertEqual(self.data(await self.call(0, "requirements.upsert", edit))["result"], saved)
+        changed = self.data(await self.call(1, "requirements.upsert", {**edit, "text": "运行完整回归"}))["result"]
+        self.assertNotEqual(changed["revision"], saved["revision"])
+        review = [{"requirement_id": saved["id"], "status": "met", "evidence": "回归通过"}]
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **flow, "revision": saved["revision"], "requirement_results": review,
+        }), "revision_mismatch", "requirements.list_readonly")
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **flow, "revision": changed["revision"], "requirement_results": review,
+        }))["requirements_passed"])
         self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
             **flow, "revision": None, "requirement_results": [],
         }), "revision_required", "workflow.bootstrap_readonly")
@@ -455,6 +467,21 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             )
             projects.append({"project_root": str(root)})
         record = {**projects[0], "kind": "scenario", "title": "订单重试", "content": "仅限一次"}
+        reference = {**projects[0], "kind": "context", "title": "同步工具",
+                     "content": "1234567 build.py", "related_paths": ["build.py"]}
+        skipped = self.data(await self.call(0, "knowledge.upsert", reference))["report"]
+        self.assertEqual(skipped, {"skipped": "reference_only"})
+        self.assertFalse((self.base / "project-a/.doc-forest/.doc-forest").exists())
+        saved = self.data(await self.call(0, "knowledge.upsert", {
+            **reference, "keep_reference": True,
+        }))["report"]
+        for tool in ("forest.locate_readonly", "forest.locate"):
+            result = self.data(await self.call(0, tool, {
+                **projects[0], "paths": ["build.py"], "task": "调整编译参数",
+            }))["report"]
+            self.assertNotIn("knowledge", result)
+        detail = self.data(await self.call(0, "knowledge.read", {**projects[0], "entry_id": saved["id"]}))
+        self.assertEqual(detail["report"]["content"], reference["content"])
         row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
         stored = self.base / "project-a" / row["path"]
         copy = self.base / "project-b" / row["path"]
@@ -579,6 +606,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(readonly_located["locations"], located["locations"])
         self.assertNotIn("cache", located)
         self.assertNotIn("score", located["locations"][0])
+        self.assertNotIn("navigation", located)
         full = self.data(await self.call(0, "forest.locate_readonly", {
             "project_root": str(project_root), "task": "恢复购买", "keywords": ["restore"],
             "details": True,
@@ -586,6 +614,24 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertIn("score", full["locations"][0])
         self.assertIn("scan", full)
         self.assertFalse(full["cache"]["enabled"])
+        (source / "test_main.py").write_text("def test_restore(): pass\n")
+        focused = self.data(await self.call(0, "forest.locate_readonly", {
+            "project_root": str(project_root), "task": "restore_purchase", "paths": ["src/main.py"],
+        }))["report"]
+        self.assertEqual(focused["first_tests"], ["src/test_main.py"])
+        self.assertIn("--tb=short", focused["test_hint"])
+        self.assertEqual(focused["locations"][0]["definitions"], {"restore_purchase": [[1, 2]]})
+        (source / "test_main.py").unlink()
+        (source / "second.py").write_text("def restore_second(): pass\n")
+        for method in ("forest.locate", "forest.locate_readonly"):
+            args = {"project_root": str(project_root), "task": "restore"}
+            top = self.data(await self.call(0, method, args))["report"]
+            both = self.data(await self.call(0, method, {**args, "max_results": 2}))["report"]
+            self.assertEqual(len(both["locations"]), 2)
+            self.assertEqual(top["locations"], both["locations"][:1])
+            self.assertEqual(top["alternative_paths"], [both["locations"][1]["path"]])
+            self.assertNotIn("alternative_paths", both)
+            self.assertEqual(top["scan"]["omitted_candidates"], 1)
         empty = self.data(await self.call(0, "forest.locate_readonly", {
             "project_root": str(project_root), "task": "unlikelysymbolxyz",
         }))["report"]
@@ -606,9 +652,15 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         for tool in ("forest.locate_readonly", "forest.locate"):
             hits = self.data(await self.call(1, tool, {**project_args, "task": "恢复购买"}))["report"]
             self.assertEqual(hits["knowledge"][0]["id"], record["id"])
-            self.assertEqual(hits["knowledge"][0]["match"], "title")
-            self.assertFalse(hits["knowledge"][0]["truncated"])
+            self.assertEqual(hits["knowledge"][0]["content"], "重复回调只发一次奖励")
+            self.assertNotIn("path", hits["knowledge"][0])
             self.assertIn("无需重读", hits["knowledge_hint"])
+            verbose = self.data(await self.call(1, tool, {
+                **project_args, "task": "恢复购买", "details": True,
+            }))["report"]["knowledge"][0]
+            self.assertEqual(verbose["match"], "title")
+            self.assertFalse(verbose["truncated"])
+            self.assertEqual(verbose["path"], record["path"])
         detail = self.data(await self.call(2, "knowledge.read", {
             **project_args, "entry_id": record["id"],
         }))["report"]

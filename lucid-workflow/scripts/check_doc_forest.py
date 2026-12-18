@@ -10,6 +10,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import forest_knowledge
 from yaml_common import YamlError, load_yaml, nonempty_string, normalize_project_path, require_keys
 from module_model import validate_module_fields
 
@@ -351,7 +352,7 @@ class ForestChecker:
             directory_names[:] = sorted(
                 name
                 for name in directory_names
-                if not (current_path / name).is_symlink()
+                if not (current_path / name).is_symlink() and not (relative == "." and name == ".doc-forest")
             )
             for name in sorted(file_names):
                 if name != "info.yml":
@@ -383,9 +384,18 @@ class ForestChecker:
                         "没有对应源目录或已停止递归",
                     )
                 directory_names[:] = [
-                    name for name in directory_names if not (current_path / name).is_symlink()
+                    name for name in directory_names
+                    if not (current_path / name).is_symlink() and not (relative == "." and name == ".doc-forest")
                 ]
         self.check_mirror_files()
+        if not self.requested_paths or any(
+            path == forest_knowledge.ROOT or path.startswith(forest_knowledge.ROOT + "/")
+            for path in self.requested_paths
+        ):
+            try:
+                forest_knowledge.index(self.root)
+            except (ValueError, OSError) as exc:
+                self.add("invalid_knowledge", forest_knowledge.ROOT, str(exc))
         self.findings.sort(key=lambda item: (item["path"], item["code"], item["message"]))
         return {
             "schema_version": "1.0",

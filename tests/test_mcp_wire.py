@@ -183,7 +183,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             {tool.name for tool in tools if tool.annotations and tool.annotations.read_only_hint},
             {
-                "events.list", "forest.locate_readonly", "forest.validate", "questions.list",
+                "events.list", "forest.locate_readonly", "forest.validate", "knowledge.read", "questions.list",
                 "requirements.list_readonly", "tasks.list", "workflow.bootstrap_readonly", "workflow.status",
             },
         )
@@ -440,6 +440,53 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         }), "revision_mismatch", "requirements.list_readonly")
 
     @with_clients
+    async def test_knowledge_delivery_is_shared_only_within_one_task(self):
+        scope = {"session_id": "session-a", "task_id": "TASK-001"}
+        projects = []
+        for name in ("project-a", "project-b"):
+            root = self.base / name
+            root.mkdir()
+            (root / ".doc-forest.yml").write_bytes(
+                (SCRIPTS.parent / "assets/doc-forest.yml").read_bytes()
+            )
+            (root / ".doc-forest").mkdir()
+            (root / ".doc-forest/info.yml").write_text(
+                'schema_version: "1.0"\npurpose: 服务\ncontents_summary: 订单\n', encoding="utf-8"
+            )
+            projects.append({"project_root": str(root)})
+        record = {**projects[0], "kind": "scenario", "title": "订单重试", "content": "仅限一次"}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        stored = self.base / "project-a" / row["path"]
+        copy = self.base / "project-b" / row["path"]
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_bytes(stored.read_bytes())
+
+        async def query(tool, **changes):
+            args = {**projects[0], **scope, "task": "订单重试", **changes}
+            return self.data(await self.call(1, tool, args))["report"].get("knowledge", [])
+
+        self.assertEqual(await query("forest.locate_readonly", knowledge_limit=0), [])
+        self.assertEqual(len(await query("forest.locate_readonly")), 1)
+        self.assertEqual(await query("forest.locate", task="修改订单重试"), [])
+        self.assertEqual(await query("knowledge.read"), [])
+        self.assertEqual(len(await query("knowledge.read", task_id="TASK-002")), 1)
+        self.assertEqual(len(await query("knowledge.read", session_id="session-b")), 1)
+        self.assertEqual(len(await query("knowledge.read", **projects[1])), 1)
+        for _ in range(2):
+            full = self.data(await self.call(2, "knowledge.read", {
+                **projects[0], **scope, "entry_id": row["id"],
+            }))["report"]
+            self.assertEqual(full["content"], "仅限一次")
+        self.data(await self.call(0, "knowledge.upsert", {
+            **record, "entry_id": row["id"], "revision": row["revision"], "content": "最多两次",
+        }))
+        self.assertEqual([hit["content"] for hit in await query("knowledge.read")], ["最多两次"])
+        self.assertEqual(await query("forest.locate_readonly"), [])
+        self.assert_tool_error(await self.call(0, "knowledge.read", {
+            **projects[0], "task_id": "TASK-001", "task": "订单重试",
+        }), "knowledge_scope_invalid", "session_id")
+
+    @with_clients
     async def test_workflow_requirements_and_forest_use_external_state(self):
         project_root = self.base / "project"
         source = project_root / "src"
@@ -537,6 +584,42 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         }))
         self.assertEqual({file: file.stat().st_mtime_ns for file in cache.iterdir()}, before)
 
+        project_args = {"project_root": str(project_root)}
+        record = self.data(await self.call(0, "knowledge.upsert", {
+            **project_args, "title": "恢复购买", "content": "重复回调只发一次奖励",
+            "kind": "scenario", "related_paths": ["src/main.py"],
+        }))["report"]
+        self.assertEqual(record["path"], ".doc-forest/.doc-forest/src/scenarios.md")
+        for tool in ("forest.locate_readonly", "forest.locate"):
+            hits = self.data(await self.call(1, tool, {**project_args, "task": "恢复购买"}))["report"]
+            self.assertEqual(hits["knowledge"][0]["id"], record["id"])
+        detail = self.data(await self.call(2, "knowledge.read", {
+            **project_args, "entry_id": record["id"],
+        }))["report"]
+        self.assertEqual(detail["content"], "重复回调只发一次奖励")
+        self.assertEqual(detail["revision"], record["revision"])
+        with patch("coordination.mcp_server.find_context", side_effect=AssertionError("scanned source")):
+            search = self.data(await self.call(1, "knowledge.read", {
+                **project_args, "task": "恢复购买",
+            }))["report"]
+        self.assertEqual(search["knowledge"][0]["id"], record["id"])
+        for kind in ("spec", "architecture", "glossary", "runbook"):
+            created = self.data(await self.call(0, "knowledge.upsert", {
+                **project_args, "kind": kind, "title": "恢复购买", "content": f"{kind} 说明",
+            }))["report"]
+            filtered = self.data(await self.call(1, "knowledge.read", {
+                **project_args, "task": "恢复购买", "kind": kind,
+            }))["report"]
+            self.assertEqual([hit["id"] for hit in filtered["knowledge"]], [created["id"]])
+            full = self.data(await self.call(2, "knowledge.read", {
+                **project_args, "entry_id": created["id"],
+            }))["report"]
+            self.assertEqual(full["kind"], kind)
+            self.assertEqual(full["content"], f"{kind} 说明")
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", {
+            **project_args, "title": "恢复购买", "content": "冲突", "kind": "scenario",
+            "entry_id": record["id"], "revision": "old",
+        }), "revision_mismatch", "重新读取")
         validation = self.data(
             await self.call(0, "forest.validate", {"project_root": str(project_root)})
         )["report"]

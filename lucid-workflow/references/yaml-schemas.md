@@ -76,7 +76,7 @@ directories:
 - 目录条目必须有 `name`，完整列出纳入范围的直接子目录。说明只保存在该子目录自己的 `info.yml`，父级不重复 `purpose` 或 `contents_summary`。
 - `recurse` 仅在为 `false` 时写出：保留当前节点、停止镜像后代，该节点不列下级目录。默认 `true`，不得显式写出。
 - 两组条目按 `name` 的 Unicode 码点排序且不得重复，名称不得含路径分隔符。
-- 被排除或不在白名单的目录不列入。脚本不跟随目录符号链接；森林仅允许真实目录和各层一个 `info.yml`。
+- 被排除或不在白名单的目录不列入。脚本不跟随目录符号链接；源码镜像仅允许真实目录和各层一个 `info.yml`。根下的 `.doc-forest/.doc-forest/` 独立存放项目知识，不列入镜像。
 
 语义写法见 [content-guidance.md](content-guidance.md)。
 

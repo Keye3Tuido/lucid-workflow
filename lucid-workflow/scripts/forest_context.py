@@ -13,6 +13,7 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import forest_knowledge
 from check_doc_forest import ConfigError, ForestChecker, normalize_project_path
 from context_cache import ContextCache
 from module_model import module_dependencies, module_text
@@ -66,9 +67,17 @@ class ContextFinder:
         use_cache: bool = True,
         cache_path: Path | None = None,
         focus: bool = True,
+        knowledge_limit: int = 3,
+        knowledge_offset: int = 0,
+        knowledge_history: forest_knowledge.DeliveryHistory | None = None,
     ):
         if max_results < 1 or max_file_bytes < 1 or max_total_bytes < 1:
             raise ConfigError("结果数和字节预算必须为正整数")
+        if not 0 <= knowledge_limit <= 10 or knowledge_offset < 0:
+            raise ConfigError("知识条数应为 0 到 10，偏移量不能为负")
+        self.knowledge_limit = knowledge_limit
+        self.knowledge_offset = knowledge_offset
+        self.knowledge_history = knowledge_history
         self.task = task
         self.keywords = derive_keywords(task, keywords or [])
         self.anchors = [normalize_project_path(value) for value in anchors or []]
@@ -389,10 +398,15 @@ class ContextFinder:
             related_modules = self.add_dependent_modules(focus_module, related_modules)
         core_members = self.core_members(focus_module, selected, related_modules)
         navigation = self.navigation(selected + related + core_members)
+        knowledge = forest_knowledge.search(
+            self.root, self.task, self.keywords, self.anchors, selected,
+            self.knowledge_limit, self.knowledge_offset, history=self.knowledge_history,
+        ) if self.knowledge_limit else {}
         return {
             "schema_version": "1.0",
             "task": self.task,
             "keywords": self.keywords,
+            **knowledge,
             "focus_module": focus_module,
             "focus_ambiguous": focus_ambiguous,
             "locations": selected,
@@ -601,6 +615,8 @@ def main() -> int:
     parser.add_argument("--max-total-bytes", type=int, default=8388608)
     parser.add_argument("--cache", type=Path, help="派生 SQLite 缓存路径")
     parser.add_argument("--no-cache", action="store_true", help="直接读取源码，不写缓存")
+    parser.add_argument("--knowledge-limit", type=int, default=3, help="知识条数上限，0 表示跳过")
+    parser.add_argument("--knowledge-offset", type=int, default=0, help="知识结果偏移量")
     parser.add_argument("--no-focus", action="store_true", help="不按最高证据模块聚焦")
     parser.add_argument("--format", choices=("text", "json"), default="text")
     arguments = parser.parse_args()
@@ -616,6 +632,8 @@ def main() -> int:
             use_cache=not arguments.no_cache,
             cache_path=arguments.cache,
             focus=not arguments.no_focus,
+            knowledge_limit=arguments.knowledge_limit,
+            knowledge_offset=arguments.knowledge_offset,
         )
     except (ConfigError, OSError, sqlite3.Error) as exc:
         if arguments.format == "json":
@@ -644,6 +662,10 @@ def main() -> int:
             f"RELATED MODULE: {item['source']} -> {item['target']}  "
             f"[{item['kind']}] {item['reason']}"
         )
+    for item in report.get("knowledge", []):
+        print(f"KNOWLEDGE: {item['id']}  {item['path']}:{item['line']}  {item['title']}")
+    if report.get("knowledge_error"):
+        print(f"KNOWLEDGE ERROR: {report['knowledge_error']}")
     for path in report["navigation"]:
         print(f"NAV: {path}")
     scan = report["scan"]

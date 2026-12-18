@@ -19,6 +19,6 @@
 
 ## 文档森林与状态写入
 
-- 已接入森林的项目在本轮首次项目写入前和完成后各校验一次。只读工作按需定位。校验异常先汇报，明确可修的随即修复并复查。森林命令与异常处理见 `references/workflow.md`。
+- 已接入森林时，本轮首次写入项目前和完成后各校验。按需定位源码和知识，通过 MCP 维护长期项目知识。异常先报，可明确修复的随即修复复查。见 `references/workflow.md`。
 - 写状态走现有入口，锁内校验与原子替换，保留审计。编辑 YAML 前读 `references/yaml-schemas.md`，写 `info.yml` 前读 `references/content-guidance.md`。按 `references/workflow.md` 管理忽略规则。不用 Git Hook，不擅自暂存或提交。
 <!-- lucid-workflow:end -->

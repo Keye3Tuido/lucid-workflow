@@ -58,11 +58,13 @@
 
 ## 森林与异常
 
+- 已接入森林的 MCP 项目按任务读取相关知识。认领后定位或检索时同时传当前 `session_id` 和 `task_id`，同一任务复用这对参数。长期约束、行为、架构、术语或操作流程变化时核对命中条目，仅在确有变化时用 `knowledge.upsert` 保存已确认、适合共享的结论。规则见[项目知识](content-guidance.md#项目知识)。保留 `.doc-forest/.doc-forest/`，切勿作为残留镜像清理。
+
 - 已接入森林的项目在本轮首次写入之前及完成之后各检查一次。配置的 `write_check.excluded_paths` 不重复触发。只读对话按需检查，未接入时直接定位源码。
 - 结构检查用 `python3 scripts/check_doc_forest.py --root <项目根目录>`。局部检查加 `--path <项目相对路径>`，机器读取可加 `--format json`。退出码 0 为通过，1 为结构问题，2 为配置或运行错误。
 - 按需求提取文件名、标识和领域词。MCP 优先用 `forest.locate_readonly`，确需持久化缓存才用 `forest.locate`。CLI 用 `python3 scripts/forest_context.py --root <项目根目录> --task <需求> --keyword <关键词> --max-results 10`，可加已知 `--path` 或 `--no-cache`。从候选定向核对源码和测试。局部架构用 `python3 scripts/forest_architecture.py --root <项目根目录> --path <模块路径>`。缓存及范围见 [路径说明](paths.md) 和 [YAML 规范](yaml-schemas.md)。
 - 森林、YAML 或复核出错时先集中汇报问题、影响和拟修复范围。依据明确的随即修复并复跑。源目录确已删除时清理残留镜像和父级条目。状态损坏时优先原有入口，只有可信副本或能唯一还原时才手动恢复，仍需锁定和原子写入。只读要求下仅报告，无法核实的数据或授权留给用户决定。
-- 森林每层仅存 `info.yml`。有效直接目录完整列出，父级只维护名称。按需要展开或折叠，忽略和允许范围按配置处理。保持结构和当前源码语义一致，详见 [内容维护指南](content-guidance.md)。
+- 源码镜像每层仅存 `info.yml`。有效直接目录完整列出，父级只维护名称。按需要展开或折叠，忽略和允许范围按配置处理。保持结构和当前源码语义一致，详见 [内容维护指南](content-guidance.md)。
 
 ## 状态持久化
 

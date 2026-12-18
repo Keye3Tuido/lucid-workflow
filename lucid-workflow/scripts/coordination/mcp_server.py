@@ -9,14 +9,17 @@ import sqlite3
 import time
 from argparse import Namespace
 from contextlib import contextmanager, nullcontext
+from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, TypedDict
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-from check_doc_forest import ConfigError, MissingForestConfig, check_forest
+import forest_knowledge
+from check_doc_forest import ConfigError, ForestChecker, MissingForestConfig, check_forest
 from forest_context import find_context
 from state_audit import ReviewJournal
 from state_files import (
@@ -820,6 +823,20 @@ def create_server(
         with file_lock(project_binding_lock):
             return {"result": review_current_requirements(session_id, project_root, results, revision)}
 
+    history_lock = Lock()
+
+    @lru_cache(maxsize=128)
+    def task_history(root: Path, session_id: str, task_id: str) -> forest_knowledge.DeliveryHistory:
+        return forest_knowledge.DeliveryHistory()
+
+    def knowledge_history(root: Path, session_id: str, task_id: str):
+        if not session_id and not task_id:
+            return None
+        if not session_id.strip() or not task_id.strip():
+            raise ToolError("knowledge_scope_invalid: 请同时提供 session_id 和 task_id")
+        with history_lock:
+            return task_history(root, session_id, task_id)
+
     @server.tool(name="forest.locate", structured_output=True)
     def locate(
         project_root: str,
@@ -828,8 +845,11 @@ def create_server(
         paths: list[str] | None = None,
         max_results: int = 10,
         no_cache: bool = False,
+        knowledge_limit: int = 3,
+        knowledge_offset: int = 0,
+        session_id: str = "", task_id: str = "",
     ) -> ReportResult:
-        """Locate relevant project files with a persistent cache by default."""
+        """Locate code and knowledge. Pass session_id and task_id to omit unchanged entries, knowledge_limit=0 for code only."""
         root = project_path(project_root)
         cache_key = hashlib.sha256(str(root).encode("utf-8")).hexdigest()
         cache_path = state_directory / "cache" / f"{cache_key}.sqlite"
@@ -839,6 +859,8 @@ def create_server(
             report = find_context(
                 root, task, keywords=keywords or [], anchors=paths or [], max_results=max_results,
                 use_cache=not no_cache, cache_path=cache_path,
+                knowledge_limit=knowledge_limit, knowledge_offset=knowledge_offset,
+                knowledge_history=knowledge_history(root, session_id, task_id),
             )
             if not no_cache:
                 if cache_path.is_file():
@@ -853,9 +875,59 @@ def create_server(
         keywords: list[str] | None = None,
         paths: list[str] | None = None,
         max_results: int = 10,
+        knowledge_limit: int = 3,
+        knowledge_offset: int = 0,
+        session_id: str = "", task_id: str = "",
     ) -> ReportResult:
-        """Locate relevant project files without using or updating the persistent cache."""
-        return locate(project_root, task, keywords, paths, max_results, no_cache=True)
+        """Locate without persistent cache. Pass session_id and task_id to omit unchanged entries. Page with knowledge_next."""
+        return locate(project_root, task, keywords, paths, max_results, no_cache=True,
+                      knowledge_limit=knowledge_limit, knowledge_offset=knowledge_offset,
+                      session_id=session_id, task_id=task_id)
+
+    def knowledge_root(project_root: str) -> Path:
+        with forest_config_errors():
+            return ForestChecker(project_path(project_root)).root
+
+    @server.tool(name="knowledge.read", annotations=READ_ONLY, structured_output=True)
+    def read_knowledge(
+        project_root: str, entry_id: str = "", task: str = "", limit: int = 3, offset: int = 0,
+        kind: str = "", session_id: str = "", task_id: str = "",
+    ) -> ReportResult:
+        """Use entry_id for the full record and revision, or task with optional kind to search without code."""
+        root = knowledge_root(project_root)
+        history = knowledge_history(root, session_id, task_id)
+        try:
+            if bool(entry_id) == bool(task.strip()):
+                raise ValueError("请指定 entry_id 或 task 中的一项")
+            if entry_id and kind:
+                raise ValueError("kind 仅用于按任务检索")
+            if entry_id:
+                row = forest_knowledge.read(root, entry_id)
+                if history is not None:
+                    history.remember(row)
+                return {"report": row}
+            return {"report": forest_knowledge.search(root, task, [], [], [], limit, offset, kind, history)}
+        except (ValueError, OSError) as exc:
+            raise ToolError(f"knowledge_invalid: {exc}") from exc
+
+    @server.tool(name="knowledge.upsert", structured_output=True)
+    def write_knowledge(
+        project_root: str, kind: str, title: str, content: str, topic: str = "",
+        related_paths: list[str] | None = None, entry_id: str = "", revision: str = "",
+        supersedes: str = "",
+    ) -> ReportResult:
+        """Save context, spec, scenario, adr, architecture, glossary or runbook. Topic defaults to common path.
+        Pass ID and revision for edits, supersedes for a new ADR. Never copy private session data."""
+        root = knowledge_root(project_root)
+        lock = state_directory / "knowledge" / hashlib.sha256(str(root).encode()).hexdigest()
+        try:
+            row = forest_knowledge.upsert(
+                root, lock, kind, title, content, topic=topic, related_paths=related_paths,
+                entry_id=entry_id, revision=revision, supersedes=supersedes,
+            )
+            return {"report": {name: row[name] for name in ("id", "revision", "line", "path")}}
+        except (ValueError, OSError) as exc:
+            raise ToolError(f"knowledge_invalid: {exc}") from exc
 
     @server.tool(name="forest.validate", annotations=READ_ONLY, structured_output=True)
     def validate(project_root: str, paths: list[str] | None = None) -> ReportResult:

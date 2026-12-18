@@ -68,6 +68,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 | 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.release`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
 | 问题 | `questions.ask`、`questions.answer`、`questions.apply`、`questions.list`。同一会话内同类型和同文本的问题复用原记录 |
 | Forest | `forest.locate_readonly` 不使用持久化缓存。`forest.locate` 默认使用缓存。两个工具均定向返回文件、模块和行号。`forest.validate` 执行结构检查 |
+| 项目知识 | `knowledge.read` 按 ID 读取或按任务搜索，可用 `kind` 限定类型，`knowledge.upsert` 写入项目共享条目。见[项目知识](content-guidance.md#项目知识) |
 | 透明审计 | `events.list` 查询协调事件，不重复保存完整验收原话 |
 
 所有工具使用明确的输入、输出类型和结构化结果。任务创建必须有非空 `acceptance_criteria`，完成必须有验证证据，验收必须有用户证据和明确任务范围。

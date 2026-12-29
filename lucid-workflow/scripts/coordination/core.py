@@ -6,6 +6,7 @@ import json
 import re
 import sqlite3
 import time
+import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,6 +24,11 @@ class LeaseLost(CoordinationError):
 PAGE_SIZE = 50
 EVENT_LIMIT = 1000
 LEASE_SECONDS = 300
+LEASE_LOST_MESSAGE = (
+    "lease_lost: 当前执行者或会话没有有效租约。请用原 agent 和 session_id 调用 tasks.claim，"
+    "认领成功后重试。任务被其他会话认领时，请先核对任务状态。"
+)
+UNKNOWN_KNOWLEDGE_BASELINE = json.dumps({"entries": {}, "paths": {}, "unknown": True})
 
 
 def page_limit(limit: int) -> int:
@@ -57,6 +63,8 @@ class Coordinator:
                     status TEXT NOT NULL,
                     executor TEXT,
                     session_id TEXT,
+                    claim_id TEXT,
+                    knowledge_state TEXT,
                     lease_until REAL,
                     verification TEXT,
                     acceptance_evidence TEXT,
@@ -128,6 +136,11 @@ class Coordinator:
             columns = {row["name"] for row in connection.execute("PRAGMA table_info(questions)")}
             if "metadata" not in columns:
                 connection.execute("ALTER TABLE questions ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
+            task_columns = {row["name"] for row in connection.execute("PRAGMA table_info(tasks)")}
+            if "knowledge_state" not in task_columns:
+                connection.execute("ALTER TABLE tasks ADD COLUMN knowledge_state TEXT")
+            if "claim_id" not in task_columns:
+                connection.execute("ALTER TABLE tasks ADD COLUMN claim_id TEXT")
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=5, isolation_level=None)
@@ -215,6 +228,96 @@ class Coordinator:
             return self._project(connection, project)
         finally:
             connection.close()
+
+    def _legacy_project_keys(self, connection: sqlite3.Connection, project: str) -> list[str]:
+        """Bound aliases, raw project keys and legacy paths that belong to the primary key."""
+        primary = self._project(connection, project)
+        keys = []
+        frontier = [primary]
+        while frontier:
+            rows = connection.execute(
+                f"SELECT alias FROM project_aliases WHERE project IN ({self._in_clause(frontier)})",
+                tuple(frontier),
+            ).fetchall()
+            added = [row["alias"] for row in rows if row["alias"] != primary and row["alias"] not in keys]
+            keys.extend(added)
+            frontier = added
+        if not Path(primary).is_absolute():
+            return keys
+        root = str(Path(primary).resolve())
+        rows = connection.execute("SELECT project FROM counters UNION SELECT project FROM tasks").fetchall()
+        for row in rows:
+            value = row[0]
+            if value == primary or value in keys or not Path(value).is_absolute():
+                continue
+            try:
+                if str(Path(value).resolve()) == root:
+                    keys.append(value)
+            except OSError:
+                continue
+        return keys
+
+    def _task_lineage(self, connection: sqlite3.Connection, project: str, task_id: str) -> list[tuple[str, str]]:
+        """Project keys and IDs that may hold the task or its events across bind_project relocations."""
+        primary = self._project(connection, project)
+        has_primary = bool(connection.execute(
+            "SELECT 1 FROM tasks WHERE project=? AND id=?", (primary, task_id)).fetchone())
+        all_keys = [primary, *self._legacy_project_keys(connection, primary)]
+        aliases = {row["alias"]: row["project"] for row in connection.execute(
+            "SELECT alias, project FROM project_aliases").fetchall()}
+        rows = connection.execute(
+            f"SELECT alias, old_id, new_id FROM relocated_ids WHERE alias IN ({self._in_clause(all_keys)})",
+            tuple(all_keys),
+        ).fetchall()
+        edges = [(row["alias"], row["old_id"], aliases.get(row["alias"], row["alias"]), row["new_id"])
+                 for row in rows]
+        new_edges = [(alias, old_id) for alias, old_id, _, new_id in edges if new_id == task_id]
+        old_edges = [(alias, old_id) for alias, old_id, _, new_id in edges if old_id == task_id]
+        if has_primary:
+            if not new_edges:
+                return [(primary, task_id)]
+            seed = new_edges
+        else:
+            keys = self._task_projects(connection, project, task_id)
+            if new_edges:
+                seed = new_edges
+            elif len(old_edges) > 1:
+                # An old ID reused by several aliases: the reference is unresolved.
+                return [(key, task_id) for key in keys]
+            elif old_edges:
+                seed = old_edges
+            else:
+                # The task may have been cleaned before its alias was bound; its events stay under alias keys.
+                return [(key, task_id) for key in dict.fromkeys([*keys, *all_keys])]
+        lineage = set(seed)
+        frontier = list(seed)
+        while frontier:
+            node = frontier.pop()
+            for alias, old_id, target, new_id in edges:
+                left, right = (alias, old_id), (target, new_id)
+                if node == left and right not in lineage:
+                    lineage.add(right)
+                    frontier.append(right)
+                elif node == right and left not in lineage:
+                    lineage.add(left)
+                    frontier.append(left)
+        if any(pair not in lineage for pair in old_edges):
+            # Another alias reused this ID as an old ID outside the chain; refuse to guess.
+            return [(primary, task_id)]
+        return sorted(lineage)
+
+    def _task_projects(self, connection: sqlite3.Connection, project: str, task_id: str) -> list[str]:
+        """Find the queue holding task_id; legacy raw keys are used only if the primary queue lacks the ID."""
+        primary = self._project(connection, project)
+        if connection.execute("SELECT 1 FROM tasks WHERE project=? AND id=?", (primary, task_id)).fetchone():
+            return [primary]
+        legacy = [key for key in self._legacy_project_keys(connection, primary)
+                  if connection.execute("SELECT 1 FROM tasks WHERE project=? AND id=?", (key, task_id)).fetchone()]
+        return legacy or [primary]
+
+    @staticmethod
+    def _in_clause(keys: list[str]) -> str:
+        return ",".join("?" for _ in keys)
 
     def task_reference(self, root: str, reference: str) -> tuple[str, dict[str, str]]:
         """Resolve a qualified reference, or report the possible meanings of a legacy ID."""
@@ -353,7 +456,13 @@ class Coordinator:
         acceptance_criteria: list[str],
         dependencies: list[str] | None = None,
         write_scope: str = "",
+        *, agent: str | None = None, session_id: str | None = None, knowledge_state: str | None = None,
     ) -> str:
+        if agent is not None or session_id is not None:
+            if not (agent and agent.strip() and session_id and session_id.strip()):
+                raise CoordinationError("claim_arguments: tasks.add 需要同时提供非空 agent 和 session_id")
+        elif knowledge_state is not None:
+            raise CoordinationError("claim_arguments: 提供 knowledge_state 时需要同时提供 agent 和 session_id")
         if not title.strip():
             raise CoordinationError("title is required")
         if not acceptance_criteria or not all(isinstance(item, str) and item.strip() for item in acceptance_criteria):
@@ -390,6 +499,10 @@ class Coordinator:
                 ),
             )
             self._event(connection, project, "task_added", task_id=task_id)
+            if agent and session_id:
+                claim = self._claim(connection, project, agent, session_id, task_id, knowledge_state)
+                if claim["reason"]:
+                    raise CoordinationError(f"{claim['reason']}: tasks.add 已回滚。仅登记待办时省略 agent 和 session_id。")
             return task_id
 
     def claim_next(self, project: str, agent: str, session_id: str) -> str | None:
@@ -399,84 +512,107 @@ class Coordinator:
         return self.claim_result(project, agent, session_id, task_id=task_id)["task_id"]
 
     def claim_result(
-        self, project: str, agent: str, session_id: str, *, task_id: str | None = None
-    ) -> dict[str, str | None]:
+        self, project: str, agent: str, session_id: str, *, task_id: str | None = None,
+        knowledge_state: str | None = None, defer_snapshot: bool = False,
+    ) -> dict[str, str | None] | None:
+        """Return None only when an eligible task or an active task without a baseline needs a snapshot."""
         if not session_id.strip():
             raise CoordinationError("session_id is required")
         with self._write() as connection:
             project = self._project(connection, project, *([task_id] if task_id else []))
-            now = self.clock()
-            active = connection.execute(
-                """
-                SELECT id, session_id FROM tasks
-                WHERE project = ? AND executor = ? AND session_id = ? AND status = 'working' AND lease_until > ?
-                """,
-                (project, agent, session_id, now),
-            ).fetchone()
-            if active:
-                if task_id is None or active["id"] == task_id:
-                    return {"task_id": active["id"], "reason": None}
+            return self._claim(connection, project, agent, session_id, task_id, knowledge_state, defer_snapshot)
+
+    def _claim(
+        self, connection: sqlite3.Connection, project: str, agent: str, session_id: str,
+        task_id: str | None, knowledge_state: str | None, defer_snapshot: bool = False,
+    ) -> dict[str, str | None] | None:
+        now = self.clock()
+        active = connection.execute(
+            """
+            SELECT id, claim_id, knowledge_state FROM tasks
+            WHERE project = ? AND executor = ? AND session_id = ? AND status = 'working' AND lease_until > ?
+            """,
+            (project, agent, session_id, now),
+        ).fetchone()
+        if active:
+            if task_id is not None and active["id"] != task_id:
                 return {"task_id": None, "reason": "executor_busy"}
-            expired = connection.execute(
-                """
-                SELECT id, executor FROM tasks
-                WHERE project = ? AND status = 'working' AND lease_until <= ?
-                  AND (? IS NULL OR id = ?)
-                """,
-                (project, now, task_id, task_id),
-            ).fetchall()
-            for task in expired:
+            missing_claim = active["claim_id"] is None
+            missing_baseline = active["knowledge_state"] is None
+            if missing_baseline and knowledge_state is None and defer_snapshot:
+                # Claims made before baselines existed get one from the caller's scan.
+                return None
+            if missing_claim or (missing_baseline and knowledge_state is not None):
                 connection.execute(
-                    """
-                    UPDATE tasks SET status = 'todo', executor = NULL, session_id = NULL,
-                        lease_until = NULL, started_at = NULL, updated_at = ?
-                    WHERE project = ? AND id = ?
-                    """,
-                    (utc_now(), project, task["id"]),
+                    """UPDATE tasks SET claim_id = COALESCE(claim_id, ?),
+                       knowledge_state = COALESCE(knowledge_state, ?)
+                       WHERE project = ? AND id = ?""",
+                    (uuid.uuid4().hex, knowledge_state, project, active["id"]),
                 )
-                self._event(
-                    connection,
-                    project,
-                    "lease_expired",
-                    agent=task["executor"],
-                    task_id=task["id"],
-                )
-            candidate = connection.execute(
-                """
-                SELECT T.id FROM tasks AS T
-                WHERE T.project = ? AND T.status = 'todo' AND T.blocked_reason IS NULL
-                  AND (? IS NULL OR T.id = ?)
-                  AND NOT EXISTS (
-                      SELECT 1 FROM dependencies AS D
-                      JOIN tasks AS P ON P.project = D.project AND P.id = D.dependency_id
-                      WHERE D.project = T.project AND D.task_id = T.id
-                        AND P.status NOT IN ('done', 'accepted')
-                  )
-                  AND (
-                      T.write_scope = '' OR NOT EXISTS (
-                          SELECT 1 FROM tasks AS W
-                          WHERE W.project = T.project AND W.status = 'working'
-                            AND W.lease_until > ? AND W.write_scope = T.write_scope
-                      )
-                  )
-                ORDER BY length(T.id), T.id LIMIT 1
-                """,
-                (project, task_id, task_id, now),
-            ).fetchone()
-            if not candidate:
-                return {"task_id": None, "reason": self._claim_failure(connection, project, task_id, now)}
-            task_id = candidate["id"]
-            now_text = utc_now()
+            return {"task_id": active["id"], "reason": None}
+        expired = connection.execute(
+            """
+            SELECT id, executor FROM tasks
+            WHERE project = ? AND status = 'working' AND lease_until <= ?
+              AND (? IS NULL OR id = ?)
+            """,
+            (project, now, task_id, task_id),
+        ).fetchall()
+        for task in expired:
             connection.execute(
                 """
-                UPDATE tasks SET status = 'working', executor = ?, session_id = ?, lease_until = ?,
-                    started_at = ?, updated_at = ?
-                WHERE project = ? AND id = ? AND status = 'todo'
+                UPDATE tasks SET status = 'todo', executor = NULL, session_id = NULL, claim_id = NULL,
+                    lease_until = NULL, started_at = NULL, knowledge_state = NULL, updated_at = ?
+                WHERE project = ? AND id = ?
                 """,
-                (agent, session_id, now + self.lease_seconds, now_text, now_text, project, task_id),
+                (utc_now(), project, task["id"]),
             )
-            self._event(connection, project, "claimed", agent=agent, task_id=task_id)
-            return {"task_id": task_id, "reason": None}
+            self._event(
+                connection,
+                project,
+                "lease_expired",
+                agent=task["executor"],
+                task_id=task["id"],
+            )
+        candidate = connection.execute(
+            """
+            SELECT T.id FROM tasks AS T
+            WHERE T.project = ? AND T.status = 'todo' AND T.blocked_reason IS NULL
+              AND (? IS NULL OR T.id = ?)
+              AND NOT EXISTS (
+                  SELECT 1 FROM dependencies AS D
+                  JOIN tasks AS P ON P.project = D.project AND P.id = D.dependency_id
+                  WHERE D.project = T.project AND D.task_id = T.id
+                    AND P.status NOT IN ('done', 'accepted')
+              )
+              AND (
+                  T.write_scope = '' OR NOT EXISTS (
+                      SELECT 1 FROM tasks AS W
+                      WHERE W.project = T.project AND W.status = 'working'
+                        AND W.lease_until > ? AND W.write_scope = T.write_scope
+                  )
+              )
+            ORDER BY length(T.id), T.id LIMIT 1
+            """,
+            (project, task_id, task_id, now),
+        ).fetchone()
+        if not candidate:
+            return {"task_id": None, "reason": self._claim_failure(connection, project, task_id, now)}
+        if defer_snapshot:
+            return None
+        task_id = candidate["id"]
+        now_text = utc_now()
+        connection.execute(
+            """
+            UPDATE tasks SET status = 'working', executor = ?, session_id = ?, lease_until = ?, claim_id = ?,
+                started_at = ?, updated_at = ?, knowledge_state = ?
+            WHERE project = ? AND id = ? AND status = 'todo'
+            """,
+            (agent, session_id, now + self.lease_seconds, uuid.uuid4().hex, now_text, now_text,
+             knowledge_state, project, task_id),
+        )
+        self._event(connection, project, "claimed", agent=agent, task_id=task_id)
+        return {"task_id": task_id, "reason": None}
 
     @staticmethod
     def _claim_failure(connection: sqlite3.Connection, project: str, task_id: str | None, now: float) -> str:
@@ -501,9 +637,21 @@ class Coordinator:
             project = self._project(connection, project, task_id)
             now = self.clock()
             self._require_lease(connection, project, task_id, agent, session_id, now)
+            task = connection.execute(
+                "SELECT claim_id, knowledge_state FROM tasks WHERE project = ? AND id = ?",
+                (project, task_id),
+            ).fetchone()
+            updates, parameters = ["lease_until = ?"], [now + self.lease_seconds]
+            if task["claim_id"] is None:
+                # Repair claims made before claim tokens and knowledge baselines existed.
+                updates.append("claim_id = ?")
+                parameters.append(uuid.uuid4().hex)
+                if task["knowledge_state"] is None:
+                    updates.append("knowledge_state = ?")
+                    parameters.append(UNKNOWN_KNOWLEDGE_BASELINE)
             connection.execute(
-                "UPDATE tasks SET lease_until = ? WHERE project = ? AND id = ?",
-                (now + self.lease_seconds, project, task_id),
+                f"UPDATE tasks SET {', '.join(updates)} WHERE project = ? AND id = ?",
+                (*parameters, project, task_id),
             )
             self._event(connection, project, "heartbeat", agent=agent, task_id=task_id)
 
@@ -518,33 +666,288 @@ class Coordinator:
         if not session_id or task["session_id"] != session_id:
             raise LeaseLost("lease belongs to a different session")
 
-    def release(self, project: str, agent: str, task_id: str, session_id: str, reason: str) -> None:
+    def release(self, project: str, agent: str, task_id: str, session_id: str, reason: str,
+                *, claim: str | None = None) -> None:
         if not reason.strip():
             raise CoordinationError("release reason is required")
         with self._write() as connection:
             project = self._project(connection, project, task_id)
             self._require_lease(connection, project, task_id, agent, session_id, self.clock())
+            if claim is not None:
+                current = connection.execute(
+                    "SELECT claim_id FROM tasks WHERE project = ? AND id = ?",
+                    (project, task_id),
+                ).fetchone()
+                if current["claim_id"] != claim:
+                    raise LeaseLost(LEASE_LOST_MESSAGE)
             connection.execute(
-                """UPDATE tasks SET status = 'todo', executor = NULL, session_id = NULL, lease_until = NULL,
-                   started_at = NULL, blocked_reason = ?, updated_at = ? WHERE project = ? AND id = ?""",
+                """UPDATE tasks SET status = 'todo', executor = NULL, session_id = NULL, claim_id = NULL,
+                   lease_until = NULL, started_at = NULL, knowledge_state = NULL, blocked_reason = ?, updated_at = ?
+                   WHERE project = ? AND id = ?""",
                 (reason, utc_now(), project, task_id),
             )
             self._event(connection, project, "released", agent=agent, task_id=task_id)
 
-    def complete(self, project: str, agent: str, task_id: str, verification: str, session_id: str) -> None:
+    def claim_token(self, project: str, task_id: str, session_id: str) -> str | None:
+        """Token of the claim currently recorded on task_id for session_id, including expired leases."""
+        with closing(self._connect()) as connection:
+            keys = self._task_projects(connection, project, task_id)
+            row = connection.execute(
+                f"""SELECT claim_id FROM tasks WHERE project IN ({self._in_clause(keys)})
+                    AND id=? AND session_id=? AND status='working'""",
+                (*keys, task_id, session_id),
+            ).fetchone()
+        return row["claim_id"] if row else None
+
+    @contextmanager
+    def claimed_edit(
+        self, project: str, task_id: str, session_id: str, agent: str, entry_id: str, revision: str,
+        claim: str | None,
+    ):
+        """Fence lease transfers and claim changes during guarded writes and early no-op returns.
+
+        Runs after taking the file lock; the caller must hold it around the guarded work."""
+        if any(char in entry_id for char in '"\\\x00'):
+            raise CoordinationError("无效的知识 ID")
+        with self._write() as connection:
+            keys = self._task_projects(connection, project, task_id)
+            path = f'$.entries."{entry_id}"'
+            lease = f"""WHERE project IN ({self._in_clause(keys)}) AND id=? AND session_id=?
+                        AND status='working' AND executor=? AND lease_until>? AND claim_id IS ?"""
+            lease_args = (*keys, task_id, session_id, agent, self.clock(), claim)
+            active = connection.execute(
+                f"SELECT json_valid(knowledge_state) AS valid FROM tasks {lease}", lease_args,
+            ).fetchone()
+            # NULL state means the task has no baseline; malformed or non-object JSON is corrupt.
+            if active and active["valid"] == 0:
+                raise LeaseLost("state_invalid: 任务知识复核状态损坏，请检查任务记录。")
+            if active and active["valid"] == 1:
+                shape = connection.execute(
+                    f"""SELECT json_type(knowledge_state) AS kind,
+                               json_type(knowledge_state, '$.entries') AS entries,
+                               json_type(knowledge_state, '$.paths') AS paths,
+                               json_type(knowledge_state, ?) AS entry,
+                               json_array_length(knowledge_state, ?) AS length,
+                               json_type(knowledge_state, ?) AS revision,
+                               json_type(knowledge_state, ?) AS title,
+                               json_type(knowledge_state, ?) AS links,
+                               EXISTS (SELECT 1 FROM json_each(knowledge_state, ?) WHERE type <> 'text') AS bad_links
+                        FROM tasks {lease}""",
+                    (path, path, f"{path}[0]", f"{path}[1]", f"{path}[2]", f"{path}[2]", *lease_args),
+                ).fetchone()
+                if shape and (shape["kind"] != "object" or shape["entries"] != "object"
+                              or shape["paths"] != "object"):
+                    raise LeaseLost("state_invalid: 任务知识复核状态损坏，请检查任务记录。")
+                if shape and shape["entry"] is not None and (
+                        shape["entry"] != "array" or shape["length"] != 3
+                        or shape["revision"] != "text" or shape["title"] != "text"
+                        or shape["links"] != "array" or shape["bad_links"]):
+                    raise LeaseLost("state_invalid: 任务知识复核状态损坏，请检查任务记录。")
+            task = connection.execute(
+                f"""SELECT json_extract(knowledge_state, ?) AS baseline,
+                           json_type(knowledge_state, ?) AS known,
+                           json_extract(knowledge_state, '$.unknown') AS unknown
+                    FROM tasks WHERE project IN ({self._in_clause(keys)}) AND id=? AND session_id=?
+                    AND status='working' AND executor=? AND lease_until>? AND claim_id IS ?""",
+                (f"{path}[0]", path, *keys, task_id, session_id, agent, self.clock(), claim),
+            ).fetchone()
+            if not task:
+                current = connection.execute(
+                    f"""SELECT 1 FROM tasks WHERE project IN ({self._in_clause(keys)}) AND id=? AND session_id=?
+                        AND status='working' AND executor=? AND lease_until>?""",
+                    (*keys, task_id, session_id, agent, self.clock()),
+                ).fetchone()
+                if current:
+                    raise LeaseLost(
+                        "revision_required: 认领已变化或读取不在当前认领期间，"
+                        "请用 knowledge.read(entry_id=…) 读取全文并传入 revision。"
+                    )
+                finished = connection.execute(
+                    f"""SELECT 1 FROM tasks WHERE project IN ({self._in_clause(keys)}) AND id=?
+                        AND status IN ('done', 'accepted')""",
+                    (*keys, task_id),
+                ).fetchone()
+                if finished or self._cleaned_task(connection, project, task_id):
+                    raise LeaseLost("revision_required: 请用 knowledge.read(entry_id=…) 读取全文并传入 revision。")
+                raise LeaseLost(LEASE_LOST_MESSAGE)
+            # Entries created after the claim have no baseline revision; upsert checks the file revision.
+            if task["known"] is not None and not task["unknown"] and task["baseline"] != revision:
+                raise LeaseLost("revision_required: 请用 knowledge.read(entry_id=…) 读取全文并传入 revision。")
+            yield
+
+    def knowledge_baseline(self, project: str, task_id: str, session_id: str, agent: str) -> dict | None:
+        with closing(self._connect()) as connection:
+            keys = self._task_projects(connection, project, task_id)
+            rows = connection.execute(
+                f"""SELECT title, acceptance_criteria, knowledge_state, claim_id FROM tasks
+                    WHERE project IN ({self._in_clause(keys)}) AND id=? AND session_id=?
+                    AND executor=? AND status='working'""",
+                (*keys, task_id, session_id, agent),
+            ).fetchall()
+        return dict(rows[0]) if rows else None
+
+    def resolved_task_exists(self, project: str, task_id: str, session_id: str, selected: list[str]) -> bool:
+        """True for an in-scope task whose knowledge review was resolved (or cleaned after resolution)."""
+        with closing(self._connect()) as connection:
+            lineage = self._task_lineage(connection, project, task_id)
+            reviewed = any(connection.execute(
+                "SELECT 1 FROM events WHERE project=? AND action='knowledge_reviewed' AND task_id=?",
+                pair,
+            ).fetchone() for pair in lineage)
+            if not reviewed:
+                return False
+            ids = ",".join("?" for _ in selected)
+            for key, item in lineage:
+                row = connection.execute(
+                    f"""SELECT 1 FROM tasks WHERE project=? AND id=?
+                        AND status IN ('done', 'accepted') AND knowledge_state IS NULL
+                        AND (session_id=? OR id IN ({ids}))""",
+                    (key, item, session_id, *selected),
+                ).fetchone()
+                if row:
+                    return True
+            return self._cleaned_task(connection, project, task_id)
+
+    def _cleaned_task(self, connection: sqlite3.Connection, project: str, task_id: str) -> bool:
+        for key, item in self._task_lineage(connection, project, task_id):
+            for row in connection.execute(
+                """SELECT detail FROM events WHERE project=? AND action='accepted_cleaned'
+                   AND detail IS NOT NULL""",
+                (key,),
+            ).fetchall():
+                if item in str(row["detail"]).split(","):
+                    return True
+        return False
+
+    def store_deferred_knowledge(self, project: str, task_id: str, updated: str, session_id: str = "") -> None:
+        with self._write() as connection:
+            keys = self._task_projects(connection, project, task_id)
+            if len(keys) > 1:
+                rows = connection.execute(
+                    f"""SELECT project, session_id FROM tasks WHERE project IN ({self._in_clause(keys)})
+                        AND id=? AND status='done' AND json_extract(knowledge_state, '$.deferred') IS NOT NULL""",
+                    (*keys, task_id),
+                ).fetchall()
+                if len(rows) > 1 and session_id:
+                    matched = [row for row in rows if row["session_id"] == session_id]
+                    if len(matched) == 1:
+                        rows = matched
+                if len(rows) == 1:
+                    keys = [rows[0]["project"]]
+                elif rows:
+                    raise CoordinationError(
+                        f"task_id_ambiguous: 编号 {task_id} 同时存在于多个旧队列，"
+                        "请用 workflow.bind_project 绑定后重试"
+                    )
+            connection.execute(
+                f"""UPDATE tasks SET knowledge_state=? WHERE project IN ({self._in_clause(keys)}) AND id=?
+                    AND status='done' AND json_extract(knowledge_state, '$.deferred') IS NOT NULL""",
+                (updated, *keys, task_id),
+            )
+
+    def pending_knowledge(self, project: str, session_id: str, task_ids: list[str]) -> dict[str, dict]:
+        with closing(self._connect()) as connection:
+            primary = self._project(connection, project)
+            ids = ",".join("?" for _ in task_ids)
+            rows = connection.execute(
+                f"""SELECT id, knowledge_state FROM tasks WHERE project=?
+                    AND status='done' AND knowledge_state IS NOT NULL
+                    AND (session_id=? OR id IN ({ids}))
+                    ORDER BY length(id), id""",
+                (primary, session_id, *task_ids),
+            ).fetchall()
+            found = {}
+            for row in rows:
+                found[row["id"]] = self._parse_knowledge_state(row)
+            for key in self._legacy_project_keys(connection, primary):
+                legacy = connection.execute(
+                    f"""SELECT T.id, T.knowledge_state FROM tasks AS T WHERE T.project=?
+                        AND T.status='done' AND T.knowledge_state IS NOT NULL
+                        AND (T.session_id=? OR T.id IN ({ids}))
+                        AND NOT EXISTS (SELECT 1 FROM tasks AS P WHERE P.project=? AND P.id=T.id)
+                        ORDER BY length(T.id), T.id""",
+                    (key, session_id, *task_ids, primary),
+                ).fetchall()
+                for row in legacy:
+                    if row["id"] in found:
+                        raise CoordinationError(
+                            f"task_id_ambiguous: 编号 {row['id']} 同时存在于多个旧队列，"
+                            "请用 workflow.bind_project 绑定后重试"
+                        )
+                    found[row["id"]] = self._parse_knowledge_state(row)
+        return found
+
+    @staticmethod
+    def _parse_knowledge_state(row: sqlite3.Row) -> dict:
+        try:
+            value = json.loads(row["knowledge_state"])
+        except (ValueError, TypeError) as exc:
+            raise CoordinationError(f"state_invalid: 任务 {row['id']} 的知识复核状态损坏") from exc
+        if not isinstance(value, dict):
+            raise CoordinationError(f"state_invalid: 任务 {row['id']} 的知识复核状态损坏")
+        return value
+
+    def _resolve_knowledge(self, connection: sqlite3.Connection, project: str, resolutions: dict[str, str],
+                           session_id: str = ""):
+        for task_id, detail in resolutions.items():
+            keys = self._task_projects(connection, project, task_id)
+            if len(keys) > 1:
+                rows = connection.execute(
+                    f"""SELECT project, session_id FROM tasks WHERE project IN ({self._in_clause(keys)})
+                        AND id=? AND status='done' AND knowledge_state IS NOT NULL""",
+                    (*keys, task_id),
+                ).fetchall()
+                if len(rows) > 1 and session_id:
+                    matched = [row for row in rows if row["session_id"] == session_id]
+                    if len(matched) == 1:
+                        rows = matched
+                if len(rows) == 1:
+                    keys = [rows[0]["project"]]
+                elif rows:
+                    raise CoordinationError(
+                        f"task_id_ambiguous: 编号 {task_id} 同时存在于多个旧队列，"
+                        "请用 workflow.bind_project 绑定后重试"
+                    )
+            changed = connection.execute(
+                f"""UPDATE tasks SET knowledge_state=NULL WHERE project IN ({self._in_clause(keys)})
+                    AND id=? AND status='done' AND knowledge_state IS NOT NULL""",
+                (*keys, task_id),
+            )
+            if changed.rowcount:
+                self._event(connection, keys[0], "knowledge_reviewed", task_id=task_id, detail=detail)
+
+    @contextmanager
+    def knowledge_review(self, project: str, resolutions: dict[str, str], session_id: str = ""):
+        with self._write() as connection:
+            self._resolve_knowledge(connection, project, resolutions, session_id)
+            yield
+
+    def complete(self, project: str, agent: str, task_id: str, verification: str, session_id: str,
+                 *, knowledge_state: str | None = None, claim: str | None = None) -> None:
         if not verification.strip():
             raise CoordinationError("verification is required")
         with self._write() as connection:
             project = self._project(connection, project, task_id)
             self._require_lease(connection, project, task_id, agent, session_id, self.clock())
+            current = connection.execute(
+                "SELECT knowledge_state, claim_id FROM tasks WHERE project = ? AND id = ?",
+                (project, task_id),
+            ).fetchone()
+            if claim is not None and current["claim_id"] != claim:
+                raise LeaseLost(LEASE_LOST_MESSAGE)
+            if claim is None and (knowledge_state is not None
+                                  or current["knowledge_state"] is not None):
+                raise LeaseLost(
+                    "lease_lost: 写入知识复核状态需要当前认领标识。请重新用 tasks.claim 认领后再完成。"
+                )
             now_text = utc_now()
             connection.execute(
                 """
                 UPDATE tasks SET status = 'done', lease_until = NULL, verification = ?,
-                    completed_at = ?, updated_at = ?
+                    completed_at = ?, updated_at = ?, knowledge_state = ?
                 WHERE project = ? AND id = ?
                 """,
-                (verification, now_text, now_text, project, task_id),
+                (verification, now_text, now_text, knowledge_state, project, task_id),
             )
             self._event(connection, project, "done", agent=agent, task_id=task_id)
 
@@ -587,25 +990,36 @@ class Coordinator:
         self, project: str, task_ids: list[str], evidence: str, *, cleanup: bool = False,
         blocked: set[str] | None = None,
         receipt: tuple[str, str] | None = None,
+        resolutions: dict[str, str] | None = None,
+        session_id: str = "",
     ) -> Iterator[list[str]]:
         """Keep task changes uncommitted until the caller persists the validated review."""
         if not evidence.strip() or not task_ids:
             raise CoordinationError("explicit evidence and task scope are required")
         with self._write() as connection:
             project = self._project(connection, project, *task_ids)
+            self._resolve_knowledge(connection, project, resolutions or {}, session_id)
             invalid = []
+            pending_review = []
             seen = set()
             for task_id in task_ids:
                 task = connection.execute(
-                    "SELECT status FROM tasks WHERE project = ? AND id = ?",
+                    "SELECT status, knowledge_state FROM tasks WHERE project = ? AND id = ?",
                     (project, task_id),
                 ).fetchone()
                 if not task or task["status"] != "done" or task_id in seen:
                     invalid.append(task_id)
+                elif task["knowledge_state"] is not None:
+                    pending_review.append(task_id)
                 seen.add(task_id)
             problems = []
             if invalid:
                 problems.append("acceptance_invalid: 仅可验收未重复的 done 任务，请用 tasks.list 核对：" + ", ".join(invalid))
+            if pending_review:
+                problems.append(
+                    "knowledge_review_required: 请先更新条目或在 workflow.checkpoint / tasks.accept 传 knowledge_unchanged 复核 "
+                    + ", ".join(pending_review)
+                )
             if blocked:
                 problems.append(
                     "task_requirements_blocked: 以下任务的关联要求未通过复核或引用有冲突："
@@ -798,7 +1212,10 @@ class Coordinator:
 
     def tasks(self, project: str, *, limit: int = -1, after: str = "", active: bool = False) -> list[dict]:
         tasks = self._read(
-            """SELECT * FROM tasks WHERE project = ? AND (length(id), id) > (length(?), ?)
+            """SELECT project, id, title, status, executor, session_id, lease_until, verification,
+                      acceptance_evidence, acceptance_criteria, write_scope, blocked_reason,
+                      created_at, updated_at, started_at, completed_at, accepted_at
+               FROM tasks WHERE project = ? AND (length(id), id) > (length(?), ?)
                AND (NOT ? OR status IN ('todo', 'working')) ORDER BY length(id), id LIMIT ?""",
             (self.project_key(project), after, after, active, limit),
         )

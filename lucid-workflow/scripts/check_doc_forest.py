@@ -81,6 +81,22 @@ def validate_config(data: Any) -> dict[str, Any]:
 
 
 class ForestChecker:
+    @staticmethod
+    def config_missing(root: Path) -> bool:
+        """Only an absent directory entry disables review. Do not follow dangling links."""
+        try:
+            (root / ".doc-forest.yml").lstat()
+        except FileNotFoundError:
+            # A missing project (e.g. an offline worktree) is not an opt-out.
+            try:
+                return root.is_dir()
+            except OSError:
+                return False
+        except OSError:
+            # Let validation report an inaccessible configuration instead of dropping pending work.
+            return False
+        return False
+
     def __init__(self, root: Path, requested_paths: list[str] | None = None):
         self.root = root.resolve()
         self.forest_root = self.root / ".doc-forest"
@@ -92,11 +108,15 @@ class ForestChecker:
         self.checked: set[str] = set()
         self.requested_paths = requested_paths or []
         config_path = self.root / ".doc-forest.yml"
-        if not config_path.is_file():
+        if not self.root.is_dir():
+            raise ConfigError(f"项目目录不可用: {self.root}")
+        if self.config_missing(self.root):
             raise MissingForestConfig(f"缺少配置文件: {config_path}")
         try:
+            if not config_path.is_file():
+                raise ConfigError(f"配置路径不是可读的普通文件: {config_path}")
             self.config = validate_config(load_yaml(config_path))
-        except YamlError as exc:
+        except (YamlError, OSError) as exc:
             raise ConfigError(str(exc)) from exc
         self.allowlist = self.config["forest"]["allowlist"]
         self.excluded = self.config["forest"]["excluded_paths"]

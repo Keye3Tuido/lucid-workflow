@@ -63,7 +63,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 | 工具组 | 入口与职责 |
 | --- | --- |
-| 会话与检查点 | `workflow.bootstrap_readonly` 读取要求、任务、开放问题和待落实决定。`workflow.bootstrap` 支持初始化会话要求。`workflow.status` 查询状态。`workflow.bind_project` 合并已知项目别名。`workflow.checkpoint` 保存本轮要求复核结果，并按明确用户证据验收和清理待办 |
+| 会话与检查点 | `workflow.bootstrap_readonly` 读取要求、任务、开放问题和待落实决定。`workflow.bootstrap` 支持初始化会话要求。`workflow.status` 查询状态。`workflow.bind_project` 合并已知项目别名。`workflow.checkpoint` 保存本轮要求复核结果，复核通过后验收和清理待办 |
 | 要求 | `requirements.list_readonly` 查询要求及其版本。`requirements.list`、`requirements.upsert`、`requirements.remove`、`requirements.review`、`requirements.inherit`，复用现有 YAML 校验、锁和审计 |
 | 任务 | `tasks.add`、`tasks.claim`、`tasks.claim_next`、`tasks.heartbeat`、`tasks.release`、`tasks.complete`、`tasks.set_blocked`、`tasks.accept`、`tasks.clean_accepted`、`tasks.list` |
 | 问题 | `questions.ask`、`questions.answer`、`questions.apply`、`questions.list`。同一会话内同类型和同文本的问题复用原记录 |
@@ -71,7 +71,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 | 项目知识 | `knowledge.read` 按 ID 读取或按任务搜索，可用 `kind` 限定类型，`knowledge.upsert` 写入项目共享条目。见[项目知识](content-guidance.md#项目知识) |
 | 透明审计 | `events.list` 查询协调事件，不重复保存完整验收原话 |
 
-所有工具使用明确的输入、输出类型和结构化结果。任务创建必须有非空 `acceptance_criteria`，完成必须有验证证据，验收必须有用户证据和明确任务范围。
+所有工具使用明确的输入、输出类型和结构化结果。任务创建必须有非空 `acceptance_criteria`，完成必须有验证证据，验收必须有明确任务范围和非空验收依据（验证、提交短哈希或用户原话）。
 
 ### 只读工具与审批
 
@@ -95,28 +95,41 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 - `requirements.upsert` 返回 `result.id` 和锁内生成的 `result.revision`。掌握完整要求时可直接用于复核。发生版本冲突时重新读取并核对变化。收到非空 `task_ids` 且未指定 `scope` 时，会使用 `task` 范围。任务要求未填写失效条件时，默认为所有关联任务均已验收或取消后。更新时会保留已有条件，除非调用方提供替换值。
 - `questions.ask` 保存当前会话的问题、类型、原因、必要背景和关联的会话要求 ID。`kind="decision"` 需要说明不确定性影响什么。`questions.answer` 和 `questions.apply` 校验会话 ID。升级前创建的项目共享问题仍接受旧式回答参数。客户端重新发现工具后，对会话问题传入其所属 `session_id`。先落实决定，再标记 `applied`。
 - 用户明确要求沿用旧记录时，调用 `requirements.inherit(session_id, project_root, source_session_id, source_item_id, user_evidence)`。同一项目的有效要求或已回答问答会在目标会话生成一项要求，附来源会话、原条目编号和用户依据。沿用要求时保留原范围、关联任务与失效条件。复核仍需在目标会话重新做。没有旧编号时，可在原会话查找。迁移过的编号按 `workflow.bind_project` 返回的 `relocated_ids` 查找。
-- 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并执行相同检查。验收须提供明确的任务范围和用户依据。
+- 交付或提交前调用 `workflow.checkpoint(project, session_id, project_root=…, revision=…, requirement_results=…)`；需要由检查点验收时同时传 `task_ids` 和非空 `user_evidence`，只做交付复核时不传。独立保存复核使用 `requirements.review`，也要传入 `revision`。要求在取证期间增删改过时，服务拒绝旧版本。为每项当前有效要求提交 `requirement_id`、`status` 和实际 `evidence`。`status` 可为 `met`、`not_applicable` 或 `unmet`。后者另填 `reason`。无要求时传空数组。未满足项会被保存，同时阻止本次验收。`tasks.accept` 也需要 `session_id`、`project_root`、`revision`、`requirement_results`，并使用 `evidence`（不是 `user_evidence`），执行相同检查。验收须提供明确的任务范围和非空依据（`tasks.accept` 用 `evidence`，`workflow.checkpoint` 用 `user_evidence`），可写验证、提交短哈希或用户原话。
 - 验收任务时，服务同时核对同一项目各会话中仍关联该任务的任务级要求。这些要求须在所属会话复核为 `met`，编号引用也须明确。更改要求后须重新复核。检查只返回被阻止的任务编号，要求正文仍按会话隔离。服务按项目登记会话归属，验收只读取该项目的要求文件。该项目已登记的要求文件缺失或损坏时，须恢复文件后再验收。旧会话在启动时登记。如果旧文件连会话 ID 或项目根目录都无法确认，服务暂停验收，直到文件恢复到可确认归属的状态。
 - 普通状态检查可以省略交付参数，此时 `requirements_passed` 为 `null`。请求由检查点验收任务时必须一并提交有效复核。验收和清理在同一个任务事务中执行。清理失败会回滚任务状态和验收事件，故障解除后可重试。
-- 收到 `review_invalid` 时按提示补齐本会话的要求复核。收到 `project_mismatch` 时核对会话和项目根目录。批量验收会同时报告范围错误（`acceptance_invalid`）和关联复核或引用阻塞（`task_requirements_blocked`）。按编号在所属会话核对证据和引用，条件改变后批量重试。不要逐项试写、原样重试或用其他会话的复核替代原记录。
-- 验收预检使用当前请求的复核结果和其他会话已保存的记录。范围、关联要求或清理检查失败时保留原复核。明确提交 `unmet` 时保存本轮复核并停止验收。
+- 收到 `review_invalid` 时按提示补齐本会话的要求复核。收到 `project_mismatch` 时核对会话和项目根目录。批量验收先检查待复核知识条目，存在时返回 `knowledge_review_required`；知识复核通过后，验收阶段会同时报告范围错误（`acceptance_invalid`）和关联复核或引用阻塞（`task_requirements_blocked`）。按编号在所属会话核对证据和引用，条件改变后批量重试。不要逐项试写、原样重试或用其他会话的复核替代原记录。
+- 验收预检使用当前请求的复核结果和其他会话已保存的记录。范围、关联要求或清理检查失败时保留原复核。明确提交 `unmet` 时保存本轮复核并停止验收，本次提交的知识复核说明同样生效。
 - 验收期间，服务在会话目录临时保存 `acceptance.pending.json`，任务事务同时登记操作编号。提交失败时按原内容还原复核。服务重启或写入前按编号恢复，不重复执行验收和清理。
 - 成功结果中的 `warning` 若含 `audit_pending`，验收已完成，请保留返回的清理清单，不要重试验收。使用 `workflow.bootstrap` 恢复审计。若出现 `recovery_pending`，请检查该会话的恢复记录、审计日志与文件权限，保留原件。
 
 ### 任务认领与暂停
 
+- 新任务立即执行时用 `tasks.add(project, title, acceptance_criteria, agent=…, session_id=…)`，一次返回任务 ID 和 `claimed=true`。依赖未完成、执行者忙或写入范围冲突时整笔回滚。只登记待办时同时省略两个参数。
 - 已知任务 ID 时用 `tasks.claim`。从队列取候选时用 `tasks.claim_next`。同一项目中，每个执行者在每个会话最多持有一项有效认领。无法认领时返回空 `task_id` 和 `reason`。常见原因是 `executor_busy`、`not_found`、`already_claimed`、`blocked`、`dependency_pending`、`write_scope_busy`、`no_eligible_tasks`。
 - 默认认领有效期为 300 秒。长操作建议每 120 秒调用 `tasks.heartbeat` 续期。续期和完成均要求认领所用的 `agent` 和 `session_id`。收到 `lease_lost` 时先调用 `tasks.claim`，认领成功后再提交。相同非空 `write_scope` 互斥。
 - 等待用户或外部结果前调用 `tasks.release(project, agent, task_id, session_id, reason)`。任务返回带阻塞原因的 `todo` 并释放认领。条件满足后，用 `tasks.set_blocked` 清除原因，再按 ID 认领。依赖完成前任务继续等待。
+
+### 项目知识复核
+
+仅启用文档森林的项目参与。首次认领时记录知识版本、标题、关联关系和文件属性；`tasks.claim`、`tasks.claim_next` 在空队列或重复认领同一任务时跳过扫描，`tasks.add` 立即认领时会先扫描再写入任务，扫描失败仍创建任务并记录不可用基线、返回 `knowledge_invalid` 警告，不阻止认领修复任务。只检查关联文件和关联目录下的文件属性，不读取源码正文。目录检查合计最多访问 4096 项，跳过符号链接、`.git`、`.doc-forest` 和 `__pycache__`、`.venv`、`node_modules` 目录。未传 `changed_paths` 时，目录超限、读取失败或关联路径本身经过符号链接会提示 `knowledge_scan_partial`。扫描目录时遇到的内部符号链接会直接跳过，也不会单独提示。单个关联路径无法读取或目录扫描超限时，该路径的文件属性不参与变更比较，其他路径和任务文本仍会核对。并行开发或目录很大时，在 `tasks.complete` 传项目相对路径 `changed_paths` 限定实际改动，此时不比较文件属性。可混传源码和文档路径，服务比对关联路径时自动排除 `.doc-forest/` 下的文件。空列表表示本次没有改动文件：不比较文件属性，也不按路径或缺失条目触发复核，但标题、验收条件或验证说明里含变更表述的条目，以及按 ID 显式引用的条目仍会核对。非空列表即使只含 `.doc-forest/` 下的文件，仍会按标题报告缺失条目。
+
+- 完成时根据改动路径、任务标题、验收条件和验证说明识别相关约束。仅路径相关的 `knowledge_hint` 不阻塞交付。出现 `targets` 时核对目标数值，服务只检查条目标题或正文中是否出现目标数字，不比较单位，也不能判断业务含义。版本号等无关数字也可能匹配，交付前请核实数字对应的实际约束。
+- 出现 `knowledge_review` 表示任务已完成，交付前仍有条目待核对。按 ID 核对已有条目，只有类型时判断是否需要新增。用 `knowledge.upsert` 保存已确认的变化。每项任务最多显示 3 条，按需用状态查询 `workflow.checkpoint(project, session_id, knowledge_offset=next_offset)` 翻页。多个任务各有不同的 `next_offset` 时，用 `knowledge_offsets={任务ID: next_offset}` 分别传入，未列出的任务沿用 `knowledge_offset`（默认从头显示）。偏移量超出末尾或之后已无待核对项时，从头显示仍未解决的条目。跨会话查询指定 `task_ids`。
+- 森林无法解析时，认领和完成仍可继续并返回 `knowledge_invalid` 警告。完成时无法读取森林的任务会延迟复核：保留传入的 `changed_paths`，未传入时还保留完成时的文件属性。若项目目录也不可用，首次恢复复核时补扫并提示 `knowledge_scan_partial`，补扫可能包含任务完成后的改动；森林恢复后首次状态查询或交付检查按认领时基线和任务文本补算待核对条目并保存，交付前同样需要更新条目或说明原因。森林仍无法解析时交付检查返回 `knowledge_invalid`，需先修复。
+- 仅当项目目录可访问且 `.doc-forest.yml` 已移除时才会停用森林。项目目录或已登记的外层 `.doc-forest` 镜像目录暂时不可用、配置路径为目录、失效的符号链接或配置不可读时，服务保留待复核项，恢复目录或修复配置后继续核对。首次使用时，若服务尚未登记外层镜像且该目录不存在，按空知识库处理，首次写入才创建目录。只读检索、定位和校验见过的镜像仅在服务进程内记忆。认领、复核、启用缓存的定位或写入时发现外层镜像会持久登记其存在。已登记的镜像缺失时，定位提示 `knowledge_error`，知识读写返回 `knowledge_invalid`，请先恢复原目录。内层知识目录 `.doc-forest/.doc-forest/` 允许首次写入时创建。停用后，已完成任务残留的知识复核在交付检查或验收时自动标记 `forest_disabled` 放行，完成时也不再计算复核。重新启用森林不会恢复已清除的复核。
+- 交付时 `workflow.checkpoint` 复查当前会话和本次验收任务。已更新的条目及被替代的 ADR 自动通过。关联条目缺失或回退时重新提示，更新条目或说明原因后保存复核结果并清除复核依据。`tasks.accept` 同样检查，也接受 `knowledge_unchanged`。
+- 无需再更新的条目逐项说明原因。若缺少主题或路径线索而无法自动确认，可在原因里引用已核对的条目 ID，避免重复新增。已有条目用 `id`，待新增项有 `key` 时用原样返回的键，否则用 `kind`。引用已有条目 ID 仅适用于按类型整体核对的条目；同一类型分多个主题核对时，请使用返回的 `key`。同类多个主题分别核对，例如 `knowledge_unchanged={"TASK-001":{"spec-1234567890abcdef":"仅重构内部实现","adr#2":"库存方案尚未采纳"}}`。遇到 `knowledge_review_required`，补齐后一次提交全部原因。
 
 ### 分页与保留
 
 `tasks.list`、`questions.list`、`events.list` 默认每页 50 条，可请求 1 至 100 条。有下一页时将 `next_after` 作为下一次的 `after`。会话恢复只返回活跃待办和当前会话待处理问题，使用 `next_task_after`、`next_question_after` 翻页。已完成待验收任务通过 `tasks.list` 读取。
 
-- 按[提交前核对](workflow.md#提交前核对)读取完整任务队列、扫描历史和展示清单。用 `questions.ask` 保留拟转移和待回复项，用户确认后用 `tasks.accept` 验收。展示清理项后用 `tasks.clean_accepted` 清理并核对返回的编号。收到未验收任务的取消指令时，说明现有服务缺少取消入口并保留记录。
+- 按[提交前核对](workflow.md#提交前核对)读取完整任务队列、扫描历史。复核通过的转换直接用 `tasks.accept` 验收，`evidence` 写验证、提交短哈希或用户原话，再列表通知用户。展示清理项后用 `tasks.clean_accepted` 清理并核对返回的编号。收到未验收任务的取消指令时，说明现有服务缺少取消入口并保留记录。
 - 每个项目保留最近 1,000 条认领、续期和过期事件。任务与问答状态变更记录继续保留。要求审计仍按会话滚动保留。
+- 服务进程为每个见过镜像的项目保留一个路径哈希，不保留镜像内容。重复访问同一路径不会增加记录。为防止自动重建暂时移走的镜像，这些哈希不按时间或数量淘汰，内存占用随不同项目路径的数量增长。进程退出后释放，已持久登记的镜像继续受保护。
 - Forest 缓存在查询后清理，淘汰 30 天未使用的文件，并按最近使用顺序将总量控制在 64 MiB。服务自身的 Uvicorn 和 MCP 运行期错误写入 `service.log`，以 1 MiB 轮转，保留 3 份旧日志。后台启动器把启动输出写入 `startup.log`。由系统服务接管的 stdout 和 stderr 由宿主配置保留规则。
-- 保存会话要求、确认决定和待验收任务以支持显式引用与人工验收。这些长期记录仍会累积。用户确认已验收任务可按既有入口清理，历史会话保留期限由用户指定。
+- 保存会话要求、确认决定和待验收任务以支持显式引用与提交前验收。这些长期记录仍会累积。已验收任务可按既有入口清理，历史会话保留期限由用户指定。
 
 ## 项目内外文件边界
 
@@ -125,6 +138,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 - `coordination.sqlite`：任务、依赖、问题、计数器、事件和要求会话的项目归属；
 - `sessions/<会话哈希>/requirements.yml` 及现有要求审计和锁；
 - `cache/<项目哈希>.sqlite`：Forest 派生缓存；
+- `knowledge/.<项目哈希>.lock` 是知识写入锁，确认无读写进程后可删除。`knowledge/<项目哈希>.mirror` 是外层镜像曾存在的空标记，需随服务状态保留。如果缺少标记且当前进程也未见过镜像，服务无法区分首次使用和镜像临时移走。
 - `service.lock`、`endpoint.json`、`service.log`；
 - 可选的服务专用虚拟环境。
 

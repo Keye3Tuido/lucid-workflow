@@ -136,12 +136,12 @@ tasks:
 - `dependencies`：引用其他已有任务，不得重复、依赖自身或形成循环；所有直接依赖为 `done` 或 `accepted` 后才能开工。
 - `working`：必须有 `executor`、`started_at`；同一执行者最多一个。
 - `done`：还须有 `completed_at` 和非空 `verification`。
-- `accepted`：还须有 `accepted_at` 和用户明确的 `acceptance_evidence`。
+- `accepted`：还须有 `accepted_at` 和非空 `acceptance_evidence`，写验证、提交短哈希或用户原话。
 - `blocked_reason`：仅在存在阻塞时填写，解除时删除。
 
-状态只能 `todo → working → done → accepted`。省略不属于当前状态的字段和空列表。明确的成果肯定可作为验收依据。提交授权仅覆盖该次提交涉及的成果。用户确认验收且复核通过后记录依据，再从 `done` 转为 `accepted`。
+状态只能 `todo → working → done → accepted`。省略不属于当前状态的字段和空列表。明确的成果肯定可作为验收依据。提交授权仅覆盖该次提交涉及的成果。复核通过后无需用户确认，记录依据并从 `done` 转为 `accepted`。
 
-旧 `done` 按待确认队列维护。每次 Git 提交前读完整份 `.todos.yml`，按[提交前核对](workflow.md#提交前核对)扫描历史并展示状态清单。可能已过时是清单备注，保留 YAML 中原有状态。收到明确取消指令时用 `todos remove` 处理，仍被依赖时先处理依赖关系。展示清理项后用 `clean-accepted` 清理已验收任务及其已满足依赖，再校验状态。
+旧 `done` 按待验收队列维护。每次 Git 提交前读完整份 `.todos.yml`，按[提交前核对](workflow.md#提交前核对)扫描历史并展示状态清单。可能已过时是清单备注，保留 YAML 中原有状态。收到明确取消指令时用 `todos remove` 处理，仍被依赖时先处理依赖关系。展示清理项后用 `clean-accepted` 清理已验收任务及其已满足依赖，再校验状态。
 
 ## 6. 状态脚本命令
 
@@ -170,7 +170,7 @@ python3 scripts/state_files.py todos add --file <文件> --title <任务> --acce
 python3 scripts/state_files.py todos remove --file <文件> --id TASK-001
 python3 scripts/state_files.py todos transition --file <文件> --id TASK-001 --to working --executor <执行者ID>
 python3 scripts/state_files.py todos transition --file <文件> --id TASK-001 --to done --verification <证据> [--verification <证据>]
-python3 scripts/state_files.py todos transition --file <文件> --id TASK-001 --to accepted --acceptance-evidence <用户验收依据>
+python3 scripts/state_files.py todos transition --file <文件> --id TASK-001 --to accepted --acceptance-evidence <验证、提交短哈希或用户原话>
 python3 scripts/state_files.py todos set-blocked --file <文件> --id TASK-001 --reason <原因>
 python3 scripts/state_files.py todos clear-blocked --file <文件> --id TASK-001
 python3 scripts/state_files.py todos clean-accepted --file <文件>

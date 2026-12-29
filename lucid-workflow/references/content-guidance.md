@@ -81,13 +81,13 @@ directories:
 
 已接入森林的项目用 MCP 维护。以下调用都带绝对路径 `project_root`。
 
-- 定位代码时用 `forest.locate_readonly` 或 `forest.locate`。默认最多返回 3 条相关知识，每条正文最多 320 字。`knowledge_limit=0` 跳过，最多可设 10。按需将 `knowledge_next` 传给 `knowledge_offset`。无命中省略知识字段。命中含来源路径、行号和匹配依据（`match`）。`truncated=false` 表示该条正文完整，可直接使用。编辑前按 ID 取最新版本。出现 `knowledge_error` 时用 `forest.validate` 核查，不能当成没有约束。
-- 任务内调用两个定位工具和 `knowledge.read` 时都传 `session_id` 和 `task_id`。同一项目、会话与任务只自动返回一次同版本的条目，更新后重新返回。按 ID 仍可随时读原文。未传两者时保持无状态。历史只保存在服务内存，最多 128 个任务、每个任务 1024 条，重启或淘汰后可再次命中。
+- 定位代码时用 `forest.locate_readonly` 或 `forest.locate`。默认最多返回 3 条相关知识，每条正文最多 320 字。`knowledge_limit=0` 跳过，最多可设 10。按需将 `knowledge_next` 传给 `knowledge_offset`。无命中省略知识字段。命中含来源路径、行号和匹配依据（`match`）。`truncated=false` 表示该条正文完整，可直接使用。出现 `knowledge_error` 时用 `forest.validate` 核查，不能当成没有约束。
+- 任务内调用两个定位工具和 `knowledge.read` 时都传 `session_id` 和 `task_id`。同一项目、会话、任务与认领只自动返回一次同版本的条目，更新或重新认领后重新返回。按 ID 仍可随时读原文。未传两者时保持无状态。历史只保存在服务内存，最多 128 个任务认领、每个最多 1024 条，重启或淘汰后可再次命中。
 - 优先按标题和正文定位，保留主路径上级的共享背景。未指定路径时，标题或 ID 直接命中的条目会提升关联源码排名。目录不会展开，去重后仍可定位源码。仅有路径线索时，主文件关联多个不同主题则不猜测，补充业务关键词或指定 ID 即可。
-- 普通定位会过滤弱相关背景和纯路径引用。旧引用的标题仍可辅助定位源码。需要历史资料时可按完整标题、ID 或路径加“追溯最近变更”查找。只查知识时用 `knowledge.read(task=…)`。例如 `knowledge.read(task="恢复购买", kind="spec")` 只查相关规格。类型过滤在分页前完成，可用 `limit` 和 `offset` 翻页。长操作手册只返回标题和定位信息，避免漏读前置或回滚步骤。遇到 `truncated` 或要修改时用 `knowledge.read(entry_id=…)` 读取原文和版本。
+- 普通定位会过滤弱相关背景和纯路径引用。旧引用的标题仍可辅助定位源码。需要历史资料时可按完整标题、ID 或路径加“追溯最近变更”查找。只查知识时用 `knowledge.read(task=…)`。例如 `knowledge.read(task="恢复购买", kind="spec")` 只查相关规格。类型过滤在分页前完成，可用 `limit` 和 `offset` 翻页。长操作手册只返回标题和定位信息，避免漏读前置或回滚步骤。遇到 `truncated=true` 时，或要在无法使用认领快捷方式时修改条目，用 `knowledge.read(entry_id=…)` 读取原文和版本。
 - 新增用 `knowledge.upsert(kind=…, title=…, content=…, related_paths=[…])`。关联路径相对项目根，目录可绑定共享背景。主题默认取关联路径的公共目录，也可指定相对主题路径，例如 `topic="payment/order/recovery"`。同一主题内相同记录复用 ID。
 - 只记录跨任务仍有用的原因、约束和例外。纯 Git 历史用 Git 查询。若 `context` 正文仅重复 `related_paths`（每行一条，可带提交号），会返回 `skipped=reference_only`，不新增或覆盖条目。确需留存此类引用时可传 `keep_reference=true`。
-- 更新除 ADR 外的条目时提供 `entry_id` 和最新 `revision`，省略关联路径即保留。版本冲突先重读。替代决策用新 ADR 的 `supersedes` 引用原 ID，历史决定仍可按 ID 查阅。
+- 更新非 ADR 条目时传 `entry_id`，省略关联路径即保留。有效认领期间，若本次认领中同一任务已定位或检索到完整正文，`knowledge.upsert` 可带认领时的 `agent`、`session_id` 和 `task_id` 代替 `revision`，无需为版本号重读。服务核对当前执行者、租约与认领，以及认领时、读取时、写入时的版本；认领后新增的条目或认领时基线不可用的任务没有认领时版本，只核对读取时与写入时的版本。重新认领或更换执行者后需重新读取。其余情况使用最新 `revision`。遇到 `revision_required` 或 `revision_mismatch` 时按 ID 重新读取，核对后传入新读取的 `revision` 再提交；仅当条目版本仍等于认领时版本时，本次认领中重新读到完整正文后可再次省略 `revision`，版本已变化时必须传入新读取的 `revision`。替代决策用新 ADR 的 `supersedes` 引用原 ID，历史决定仍可按 ID 查阅。
 
 知识根目录为 `.doc-forest/.doc-forest/`，首次写入才创建。目录可按领域逐层展开，不建镜像说明。Markdown 中的 `lucid` 标记随条目保留。除 ADR 外，各类文档在新增时按完整条目分卷，每卷建议最多 16 条或约 4096 字符。较长的单条内容完整保存，必要时按语义拆分。ADR 每项独立成文。移动整份文档可保留 ID。
 

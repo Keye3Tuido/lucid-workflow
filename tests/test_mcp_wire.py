@@ -1,3 +1,4 @@
+import os
 import asyncio
 import hashlib
 import json
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import unittest
 from argparse import Namespace
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from functools import wraps
 from pathlib import Path
 from unittest.mock import patch
@@ -19,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 try:
     import uvicorn
     from mcp import Client
+    import forest_knowledge
     import state_audit
     from coordination.core import Coordinator
     from coordination.mcp_server import create_server
@@ -450,6 +452,1835 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         self.assert_tool_error(await self.call(0, "requirements.review", {
             **session, "revision": old, "results": [],
         }), "revision_mismatch", "requirements.list_readonly")
+
+    def review_project(self):
+        root = (self.base / "review").resolve()
+        root.mkdir()
+        self.project = str(root)
+        (root / ".doc-forest.yml").write_bytes((SCRIPTS.parent / "assets/doc-forest.yml").read_bytes())
+        (root / "order.py").write_text("before")
+        return root
+
+    async def finish_review_task(self, task_id, **extra):
+        return self.data(await self.call(0, "tasks.complete", {
+            "project": self.project, "task_id": task_id, "session_id": "session-a",
+            "agent": "A", "verification": "已验证", **extra,
+        }))
+
+    @with_clients
+    async def test_add_and_claim_is_atomic_under_contention(self):
+        self.review_project()
+        args = {"project": self.project, "title": "更新缓存", "acceptance_criteria": ["验证"],
+                "write_scope": "cache", "agent": "A", "session_id": "session-a"}
+        for missing in ("session_id", "agent"):
+            self.assert_tool_error(await self.call(0, "tasks.add", {
+                k: v for k, v in args.items() if k != missing
+            }), "claim_arguments", missing)
+        calls = [self.call(i, "tasks.add", {**args, "agent": a, "session_id": s})
+                 for i, (a, s) in enumerate(self.identities)]
+        results = await asyncio.gather(*calls)
+        winners = [i for i, r in enumerate(results) if not r.is_error]
+        self.assertEqual(len(winners), 1)
+        winner = winners[0]
+        self.assertEqual(self.data(results[winner]), {"task_id": "TASK-001", "claimed": True})
+        for i, r in enumerate(results):
+            if i != winner:
+                self.assert_tool_error(r, "write_scope_busy", "tasks.add")
+        agent, sid = self.identities[winner]
+        self.assert_tool_error(await self.call(winner, "tasks.add", {
+            **args, "agent": agent, "session_id": sid, "write_scope": "",
+        }), "executor_busy", "tasks.add")
+        self.assert_tool_error(await self.call(1, "tasks.add", {
+            **args, "agent": "new", "write_scope": "", "dependencies": ["TASK-001"],
+        }), "dependency_pending", "tasks.add")
+        db = Coordinator(self.database, clock=self.clock)
+        self.assertEqual([x["status"] for x in db.tasks(self.project)], ["working"])
+        self.assertEqual([x["action"] for x in db.events(self.project)], ["task_added", "claimed"])
+        self.assertEqual(await self.add_task("稍后处理"), "TASK-002")
+
+    @with_clients
+    async def test_full_hit_edit_uses_claim_snapshot_and_still_checks_conflicts(self):
+        root = self.review_project()
+        scope = {"session_id": "session-a"}
+        record = {"project_root": self.project, "title": "订单重试", "content": "一次",
+                  "kind": "scenario", "related_paths": ["order.py"]}
+        first = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = self.data(await self.call(0, "tasks.add", {
+            **scope, "agent": "A", "project": self.project, "title": "修改订单重试", "acceptance_criteria": ["验证"],
+        }))["task_id"]
+        scope["task_id"] = task
+        edit = {**scope, **record, "agent": "A", "entry_id": first["id"], "content": "两次"}
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "revision_required", "knowledge.read")
+        query = {**scope, "project_root": self.project, "task": "订单重试"}
+        hit = self.data(await self.call(0, "forest.locate_readonly", query))["report"]["knowledge"][0]
+        self.assertEqual(hit["content"], "一次")
+        for override in ({"task_id": "TASK-999"}, {"session_id": "session-b"}):
+            self.assert_tool_error(await self.call(1, "knowledge.upsert", {**edit, **override}),
+                                   "revision_required", "knowledge.read")
+        self.assert_tool_error(await self.call(1, "knowledge.upsert", {**edit, "agent": ""}),
+                               "revision_required", "非空 agent")
+        unscoped = await self.call(1, "knowledge.upsert", {**edit, "session_id": "", "task_id": ""})
+        self.assert_tool_error(unscoped, "revision_required", "session_id 和 task_id")
+        self.assertNotIn("非空 agent", "\n".join(block.text for block in unscoped.content))
+        for partial_scope in ({"session_id": "session-a", "task_id": ""}, {"session_id": "", "task_id": task}):
+            self.assert_tool_error(await self.call(1, "knowledge.upsert", {**edit, **partial_scope}),
+                                   "knowledge_scope_invalid", "session_id 和 task_id")
+        self.assert_tool_error(await self.call(1, "knowledge.upsert", {**edit, "agent": "B"}),
+                               "lease_lost", "tasks.claim")
+        changed = self.data(await self.call(0, "knowledge.upsert", edit))["report"]
+        self.assertNotEqual(changed["revision"], first["revision"])
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "revision_mismatch", "重新读取")
+        self.data(await self.call(0, "knowledge.read", query))
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "revision_required", "knowledge.read")
+        (root / "order.py").write_text("new")
+        self.assertEqual(await self.finish_review_task(task), {"ok": True})
+
+    @with_clients
+    async def test_upsert_rejects_malformed_entry_id(self):
+        self.review_project()
+        record = {"project_root": self.project, "title": "订单重试", "content": "一次",
+                  "kind": "scenario", "related_paths": ["order.py"]}
+        for entry_id in ('a"b', "a\\b"):
+            with self.subTest(entry_id=entry_id):
+                self.assert_tool_error(
+                    await self.call(0, "knowledge.upsert", {**record, "entry_id": entry_id, "revision": "abc"}),
+                    "knowledge_invalid", "无效的知识 ID",
+                )
+
+    @with_clients
+    async def test_claim_snapshot_is_bound_to_the_current_claim(self):
+        self.review_project()
+        scope = {"session_id": "session-a"}
+        record = {"project_root": self.project, "title": "订单重试", "content": "一次",
+                  "kind": "scenario", "related_paths": ["order.py"]}
+        first = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = self.data(await self.call(0, "tasks.add", {
+            **scope, "agent": "A", "project": self.project, "title": "修改订单重试", "acceptance_criteria": ["验证"],
+        }))["task_id"]
+        query = {"project_root": self.project, **scope, "task_id": task}
+        self.data(await self.call(0, "knowledge.read", {**query, "entry_id": first["id"]}))
+        self.data(await self.call(0, "tasks.release", {
+            "project": self.project, "agent": "A", "task_id": task, "session_id": "session-a", "reason": "等待",
+        }))
+        self.data(await self.call(1, "tasks.set_blocked", {
+            "project": self.project, "task_id": task,
+        }))
+        self.assertEqual(self.data(await self.call(1, "tasks.claim", {
+            "project": self.project, "agent": "B", "session_id": "session-a", "task_id": task,
+        }))["task_id"], task)
+        edit = {**record, **query, "agent": "B", "entry_id": first["id"], "content": "两次"}
+        self.assert_tool_error(await self.call(1, "knowledge.upsert", {**edit, "revision": "   "}),
+                               "revision_required", "knowledge.read")
+        self.assert_tool_error(await self.call(1, "knowledge.upsert", edit), "revision_required", "knowledge.read")
+        self.data(await self.call(1, "knowledge.read", {**query, "entry_id": first["id"]}))
+        self.assertEqual(self.data(await self.call(1, "knowledge.upsert", edit))["report"]["id"], first["id"])
+
+    @with_clients
+    async def test_full_hit_edit_applies_to_reference_entries(self):
+        self.review_project()
+        scope = {"session_id": "session-a"}
+        record = {"project_root": self.project, "title": "订单引用", "content": "order.py",
+                  "kind": "context", "related_paths": ["order.py"], "keep_reference": True}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = self.data(await self.call(0, "tasks.add", {
+            **scope, "agent": "A", "project": self.project, "title": "补充订单引用", "acceptance_criteria": ["验证"],
+        }))["task_id"]
+        scope["task_id"] = task
+        hit = self.data(await self.call(0, "knowledge.read", {
+            **scope, "project_root": self.project, "task": "订单引用",
+        }))["report"]["knowledge"][0]
+        self.assertEqual(hit["id"], row["id"])
+        changed = self.data(await self.call(0, "knowledge.upsert", {
+            **record, **scope, "agent": "A", "entry_id": row["id"], "content": "order.py\n说明补充",
+        }))["report"]
+        self.assertNotEqual(changed["revision"], row["revision"])
+
+    @with_clients
+    async def test_concurrent_full_hits_cannot_overwrite_each_other(self):
+        self.review_project()
+        record = {"project_root": self.project, "title": "订单回调", "content": "仅一次", "kind": "spec"}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        scopes = []
+        for i, (agent, session) in enumerate(self.identities[:2]):
+            task = self.data(await self.call(i, "tasks.add", {
+                "project": self.project, "agent": agent, "session_id": session,
+                "title": "修改订单回调", "acceptance_criteria": ["验证"],
+            }))
+            scope = {"session_id": session, "task_id": task["task_id"]}
+            scopes.append(scope)
+            hits = self.data(await self.call(i, "knowledge.read", {
+                "project_root": self.project, **scope, "task": record["title"],
+            }))["report"]["knowledge"]
+            self.assertEqual(hits[0]["content"], record["content"])
+        results = await asyncio.gather(*(self.call(i, "knowledge.upsert", {
+            **record, **scope, "agent": self.identities[i][0], "entry_id": row["id"], "content": f"规则 {i}",
+        }) for i, scope in enumerate(scopes)))
+        winners = [i for i, result in enumerate(results) if not result.is_error]
+        self.assertEqual(len(winners), 1)
+        self.assert_tool_error(results[1 - winners[0]], "revision_mismatch", "重新读取")
+        saved = self.data(await self.call(2, "knowledge.read", {
+            "project_root": self.project, "entry_id": row["id"],
+        }))["report"]
+        self.assertEqual(saved["content"], f"规则 {winners[0]}")
+
+    @with_clients
+    async def test_truncated_or_expired_hit_cannot_replace_content(self):
+        self.review_project()
+        record = {"project_root": self.project, "title": "订单回滚", "kind": "runbook", "content": "步骤" * 200}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = await self.add_task("订单回滚")
+        await self.claim(0)
+        scope = {"session_id": "session-a", "task_id": task}
+        query = {"project_root": self.project, **scope}
+        hit = self.data(await self.call(0, "knowledge.read", {**query, "task": "订单回滚"}))["report"]["knowledge"][0]
+        self.assertTrue(hit["truncated"])
+        edit = {**record, **scope, "agent": "A", "entry_id": row["id"], "content": "缩短"}
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "revision_required", "knowledge.read")
+        self.data(await self.call(0, "knowledge.read", {**query, "entry_id": row["id"]}))
+        self.clock.value += 31
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "lease_lost", "tasks.claim")
+        self.assertEqual(await self.claim(0), task)
+        await self.stop_server()
+        await self.start_server()
+        await self.open_clients()
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "revision_required", "knowledge.read")
+        self.data(await self.call(0, "knowledge.upsert", {**edit, "revision": row["revision"]}))
+
+    @with_clients
+    async def test_idle_and_repeat_claim_skip_baseline(self):
+        self.review_project()
+        with patch.object(forest_knowledge, "review_baseline", wraps=forest_knowledge.review_baseline) as scan:
+            self.assertIsNone(await self.claim(0))
+            scan.assert_not_called()
+            task = await self.add_task("调整订单")
+            self.assertEqual(await self.claim(0), task)
+            self.assertEqual(await self.claim(0), task)
+            self.assertIsNone(await self.claim(1))
+            self.clock.value += 31
+            self.assertEqual(await self.claim(1), task)
+            # The new executor takes a fresh baseline after the lease expires.
+            self.assertEqual(scan.call_count, 2)
+
+    @with_clients
+    async def test_claim_rechecks_ownership_after_unlocked_scan(self):
+        self.review_project()
+        task = await self.add_task("检查订单")
+        db = Coordinator(self.database, lease_seconds=30, clock=self.clock)
+        scan = forest_knowledge.review_baseline
+
+        def compete(root):
+            self.assertEqual(db.claim(self.project, task, "B", "session-b"), task)
+            return scan(root)
+
+        with patch.object(forest_knowledge, "review_baseline", compete):
+            self.assertIsNone(await self.claim(0))
+        self.assertEqual(await self.claim(1), task)
+
+    @with_clients
+    async def test_lease_transfer_while_waiting_for_knowledge_lock(self):
+        self.review_project()
+        record = {"project_root": self.project, "kind": "spec", "title": "订单重试", "content": "一次"}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = await self.add_task("调整订单重试")
+        await self.claim(0)
+        scope = {"session_id": "session-a", "task_id": task}
+        self.data(await self.call(0, "knowledge.read", {
+            "project_root": self.project, **scope, "task": "订单重试",
+        }))
+        lock = forest_knowledge.file_lock
+        db = Coordinator(self.database, lease_seconds=30, clock=self.clock)
+
+        @contextmanager
+        def transfer(path):
+            with lock(path):
+                self.clock.value += 31
+                self.assertEqual(db.claim(self.project, task, "B", "session-a"), task)
+                yield
+
+        with patch.object(forest_knowledge, "file_lock", transfer):
+            result = await self.call(0, "knowledge.upsert", {
+                **scope, **record, "agent": "A", "entry_id": row["id"], "content": "两次",
+            })
+        self.assert_tool_error(result, "lease_lost", "tasks.claim")
+        self.assertEqual(forest_knowledge.read(Path(self.project), row["id"])["content"], "一次")
+
+    @with_clients
+    async def test_reclaim_by_same_executor_while_waiting_for_knowledge_lock(self):
+        self.review_project()
+        record = {"project_root": self.project, "kind": "spec", "title": "订单重试", "content": "一次"}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = await self.add_task("调整订单重试")
+        await self.claim(0)
+        scope = {"session_id": "session-a", "task_id": task}
+        self.data(await self.call(0, "knowledge.read", {
+            "project_root": self.project, **scope, "task": "订单重试",
+        }))
+        lock = forest_knowledge.file_lock
+        db = Coordinator(self.database, lease_seconds=30, clock=self.clock)
+
+        @contextmanager
+        def reclaim(path):
+            with lock(path):
+                self.clock.value += 31
+                self.assertEqual(db.claim(self.project, task, "A", "session-a"), task)
+                yield
+
+        with patch.object(forest_knowledge, "file_lock", reclaim):
+            result = await self.call(0, "knowledge.upsert", {
+                **scope, **record, "agent": "A", "entry_id": row["id"], "content": "两次",
+            })
+        self.assert_tool_error(result, "revision_required", "认领已变化")
+        self.assertEqual(forest_knowledge.read(Path(self.project), row["id"])["content"], "一次")
+
+    @with_clients
+    async def test_accept_normalizes_empty_revision_before_knowledge_gate(self):
+        self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "订单重试", "content": "仅一次",
+            "related_paths": ["order.py"],
+        }))
+        session = {"session_id": "session-a", "project_root": self.project}
+        self.data(await self.call(0, "requirements.upsert", {**session, "text": "运行回归"}))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        completed = await self.finish_review_task(task, changed_paths=["order.py"])
+        self.assertIn("knowledge_review", completed)
+        accept = {"project": self.project, "task_ids": [task], "evidence": "确认", **session}
+        for revision in ("", "   "):
+            with self.subTest(revision=revision):
+                self.assert_tool_error(await self.call(0, "tasks.accept", {
+                    **accept, "revision": revision, "requirement_results": [],
+                }), "revision_required", "workflow.bootstrap_readonly")
+
+    @with_clients
+    async def test_empty_revision_cannot_accept_on_fresh_session(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        await self.finish_review_task(task)
+        session = {"session_id": "session-a", "project_root": self.project}
+        self.assert_tool_error(await self.call(0, "tasks.accept", {
+            "project": self.project, "task_ids": [task], "evidence": "确认",
+            **session, "revision": "", "requirement_results": [],
+        }), "revision_required", "workflow.bootstrap_readonly")
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, **session, "revision": "   ", "task_ids": [task],
+            "user_evidence": "确认", "requirement_results": [],
+        }), "revision_required", "workflow.bootstrap_readonly")
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a", "revision": "   ", "knowledge_offset": 1,
+        }))
+        self.assertIsNone(status["requirements_passed"])
+
+    @with_clients
+    async def test_delivery_reports_knowledge_invalid_while_forest_broken(self):
+        root = self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        self.assertIn("knowledge_review", await self.finish_review_task(task))
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("invalid")
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a", "project_root": self.project,
+            "requirement_results": [],
+        }), "knowledge_invalid", "forest.validate")
+
+    @with_clients
+    async def test_unmet_review_reports_remaining_knowledge_hints(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        self.assertIn("knowledge_review", await self.finish_review_task(task))
+        scope = {"project_root": self.project, "session_id": "session-a"}
+        requirement = self.data(await self.call(0, "requirements.upsert", {
+            **scope, "text": "验证存储",
+        }))["result"]["id"]
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        result = self.data(await self.call(0, "workflow.checkpoint", {
+            **scope, "project": self.project, "revision": rev, "task_ids": [task],
+            "requirement_results": [{"requirement_id": requirement, "status": "unmet",
+                                     "evidence": "未验证", "reason": "环境不可用"}],
+        }))
+        self.assertFalse(result["requirements_passed"])
+        self.assertIn(task, result["knowledge_review"])
+
+    @with_clients
+    async def test_delivery_holds_knowledge_write_lock_until_resolution_commit(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        await self.finish_review_task(task)
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "title": "订单存储", "kind": "adr", "content": "按日期分表",
+        }))
+        expected = self.database.parent / "knowledge" / hashlib.sha256(self.project.encode()).hexdigest()
+        events = []
+        outstanding = forest_knowledge.outstanding
+        resolve = Coordinator.knowledge_review
+
+        @contextmanager
+        def trace_lock(path):
+            with forest_knowledge.file_lock(path):
+                if path == expected:
+                    events.append("lock")
+                yield
+                if path == expected:
+                    events.append("unlock")
+
+        def check(*args):
+            events.append("check")
+            return outstanding(*args)
+
+        @contextmanager
+        def commit(*args):
+            with resolve(*args):
+                yield
+            with sqlite3.connect(self.database) as connection:
+                self.assertIsNone(connection.execute(
+                    "SELECT knowledge_state FROM tasks WHERE id=?", (task,)).fetchone()[0])
+            events.append("commit")
+
+        with patch("coordination.mcp_server.file_lock", trace_lock), patch.object(
+            forest_knowledge, "outstanding", check
+        ), patch.object(Coordinator, "knowledge_review", commit):
+            args = {"project": self.project, "project_root": self.project, "session_id": "session-a",
+                    "requirement_results": []}
+            self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", args))["requirements_passed"])
+        self.assertEqual(events, ["lock", "check", "commit", "unlock"])
+
+    @with_clients
+    async def test_delivery_detects_document_revert_after_completion(self):
+        root = self.review_project()
+        record = {"project_root": self.project, "kind": "scenario", "title": "订单重试",
+                  "content": "一次", "related_paths": ["order.py"]}
+        old = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("changed")
+        edit = {**record, "entry_id": old["id"], "revision": old["revision"], "content": "两次"}
+        new = self.data(await self.call(0, "knowledge.upsert", edit))["report"]
+        self.assertEqual(await self.finish_review_task(task), {"ok": True})
+        self.data(await self.call(0, "knowledge.upsert", {
+            **edit, "revision": new["revision"], "content": "一次",
+        }))
+        args = {"project": self.project, "project_root": self.project, "session_id": "session-a",
+                "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", args),
+                               "knowledge_review_required", old["id"])
+        self.data(await self.call(0, "knowledge.upsert", edit))
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", args))["requirements_passed"])
+
+    @with_clients
+    async def test_unmet_delivery_commits_resolved_knowledge(self):
+        root = self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        await self.finish_review_task(task)
+        scope = {"project_root": self.project, "session_id": "session-a"}
+        doc = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "adr", "title": "订单存储", "content": "采用事件流",
+        }))["report"]
+        requirement = self.data(await self.call(0, "requirements.upsert", {
+            **scope, "text": "验证存储",
+        }))["result"]["id"]
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        result = self.data(await self.call(0, "workflow.checkpoint", {
+            **scope, "project": self.project, "revision": rev,
+            "requirement_results": [{"requirement_id": requirement, "status": "unmet",
+                                     "evidence": "未验证", "reason": "环境不可用"}],
+        }))
+        self.assertFalse(result["requirements_passed"])
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertNotIn("knowledge_review", status)
+        self.assertIn("knowledge_reviewed", str(Coordinator(self.database).events(self.project)))
+        (root / doc["path"]).unlink()
+
+    @with_clients
+    async def test_unmet_review_accepts_cross_session_knowledge_reasons(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        self.assertIn("knowledge_review", await self.finish_review_task(task))
+        scope = {"project_root": self.project, "session_id": "session-b"}
+        requirement = self.data(await self.call(1, "requirements.upsert", {
+            **scope, "text": "验证存储",
+        }))["result"]["id"]
+        rev = self.data(await self.call(1, "requirements.list", scope))["revision"]
+        result = self.data(await self.call(1, "workflow.checkpoint", {
+            "project": self.project, **scope, "revision": rev, "task_ids": [task],
+            "requirement_results": [{"requirement_id": requirement, "status": "unmet",
+                                     "evidence": "未验证", "reason": "环境不可用"}],
+            "knowledge_unchanged": {task: {"adr": "暂不记录"}},
+        }))
+        self.assertFalse(result["requirements_passed"])
+        self.assertNotIn("knowledge_review", result)
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertNotIn("knowledge_review", status)
+
+    @with_clients
+    async def test_review_separates_decisions_and_reasons(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策；新增库存架构决策")
+        await self.claim(0)
+        items = (await self.finish_review_task(task))["knowledge_review"][task]["items"]
+        self.assertEqual(len(items), 2)
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "adr", "title": "订单存储", "content": "采用事件流",
+        }))
+        args = {"project": self.project, "project_root": self.project, "session_id": "session-a",
+                "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", args),
+                               "knowledge_review_required", "库存")
+        remaining = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))["knowledge_review"][task]["items"]
+        self.assertEqual(remaining, items[1:])
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **args, "knowledge_unchanged": {task: {remaining[0]["key"]: "库存决策仍在讨论"}},
+        }))["requirements_passed"])
+
+    @with_clients
+    async def test_knowledge_review_lifecycle(self):
+        root = self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        delivery = {**session, "project_root": self.project, "requirement_results": []}
+        record = {"project_root": self.project, "kind": "scenario", "title": "订单重试",
+                  "content": "仅重试一次", "related_paths": ["order.py"]}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = await self.add_task("修复订单重试")
+        self.assertEqual(task, await self.claim(0))
+        (root / "order.py").write_text("after")
+        self.assertEqual(task, await self.claim(0))
+        done = await self.finish_review_task(task)
+        self.assertTrue(done["ok"])
+        self.assertIn(row["id"], str(done["knowledge_review"]))
+        self.assertNotIn("仅重试一次", str(done))
+        other = self.data(await self.call(1, "workflow.checkpoint", {**session, "session_id": "session-b"}))
+        self.assertNotIn("knowledge_review", other)
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", row["id"])
+        self.data(await self.call(0, "knowledge.upsert", {
+            **record, "entry_id": row["id"], "revision": row["revision"], "content": "重试两次",
+        }))
+        result = self.data(await self.call(0, "workflow.checkpoint", delivery))
+        self.assertTrue(result["requirements_passed"])
+        self.assertNotIn("knowledge_review", result)
+        self.assertNotIn("knowledge_review", self.data(await self.call(0, "workflow.checkpoint", session)))
+
+    @with_clients
+    async def test_knowledge_review_reason_and_quiet_paths(self):
+        root = self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        for title in ("检查架构决策", "修复错别字", "新增架构决策"):
+            task = await self.add_task(title)
+            self.assertEqual(task, await self.claim(0))
+            done = await self.finish_review_task(task)
+            if title == "新增架构决策":
+                self.assertIn("adr", str(done["knowledge_review"]))
+            else:
+                self.assertEqual(done, {"ok": True})
+        delivery = {**session, "project_root": self.project, "requirement_results": []}
+        reason = "仅整理讨论记录，尚未批准方案"
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {"adr": reason}},
+        }))["requirements_passed"])
+        self.assertNotIn("knowledge_review", self.data(await self.call(0, "workflow.checkpoint", session)))
+        self.assertIn(reason, str(Coordinator(self.database).events(self.project)))
+        self.assertFalse((root / ".doc-forest").exists())
+
+    @with_clients
+    async def test_review_survives_restart_and_gates_cross_session_acceptance(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        self.assertEqual(task, await self.claim(0))
+        await self.finish_review_task(task)
+        await self.stop_server()
+        await self.start_server()
+        await self.open_clients()
+        session = {"session_id": "session-b", "project_root": self.project}
+        rev = self.data(await self.call(1, "requirements.list", session))["revision"]
+        args = {**session, "task_ids": [task], "project": self.project, "revision": rev,
+                "requirement_results": []}
+        record = {"project_root": self.project, "kind": "adr", "title": "报表", "content": "使用离线汇总"}
+        self.data(await self.call(1, "knowledge.upsert", record))
+        self.assert_tool_error(await self.call(1, "tasks.accept", {**args, "evidence": "确认"}),
+                               "knowledge_review_required", task)
+        self.assert_tool_error(await self.call(1, "workflow.checkpoint", {
+            **args, "user_evidence": "确认", "knowledge_unchanged": {task: {"adr": "  "}},
+        }), "knowledge_reason_invalid", "'adr'")
+        self.data(await self.call(1, "knowledge.upsert", {**record, "title": "订单存储"}))
+        result = self.data(await self.call(1, "workflow.checkpoint", {**args, "user_evidence": "确认"}))
+        self.assertEqual(result["cleaned"], [task])
+
+    @with_clients
+    async def test_review_scope_supersession_and_revisions(self):
+        root = self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        record = {"project_root": self.project, "kind": "adr", "title": "目录约束",
+                  "content": "按目录存放", "related_paths": ["src"]}
+        old = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        other = self.data(await self.call(0, "knowledge.upsert", {
+            **record, "kind": "spec", "title": "其他", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("迁移模块并修改目录约束")
+        self.assertEqual(task, self.data(await self.call(0, "tasks.claim", {
+            **session, "task_id": task, "agent": "A",
+        }))["task_id"])
+        (root / "order.py").write_text("concurrent edit")
+        done = await self.finish_review_task(task, changed_paths=["src/sub/module.py"])
+        self.assertIn(old["id"], str(done))
+        self.assertNotIn(other["id"], str(done))
+        self.data(await self.call(0, "knowledge.upsert", {
+            **record, "supersedes": old["id"], "content": "改为按模块存放",
+        }))
+        self.assertNotIn("knowledge_review", self.data(await self.call(0, "workflow.checkpoint", session)))
+        task = await self.add_task("调整目录约束")
+        await self.claim(0)
+        self.data(await self.call(0, "knowledge.upsert", {
+            **record, "kind": "spec", "title": "其他", "related_paths": ["order.py"],
+            "entry_id": other["id"], "revision": other["revision"], "content": "新规则",
+        }))
+        self.assertEqual(await self.finish_review_task(task, changed_paths=["order.py"]), {"ok": True})
+
+    @with_clients
+    async def test_review_paging_and_invalid_evidence(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        for i in range(4):
+            self.data(await self.call(0, "knowledge.upsert", {
+                "project_root": self.project, "kind": "spec", "title": f"规格 {i}",
+                "content": "不自动返回正文", "related_paths": ["order.py"],
+            }))
+        task = await self.add_task("调整规格 0、规格 1、规格 2、规格 3")
+        await self.claim(0)
+        first = (await self.finish_review_task(task, changed_paths=["order.py"]))["knowledge_review"][task]
+        self.assertEqual(len(first["items"]), 3)
+        self.assertNotIn("不自动返回正文", str(first))
+        second = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offset": first["next_offset"],
+        }))["knowledge_review"][task]
+        reasons = {item["id"]: "仅调整实现" for item in first["items"]}
+        last = second["items"][0]["id"]
+        self.assertNotIn(last, reasons)
+        delivery = {**session, "project_root": self.project, "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: reasons},
+        }), "knowledge_review_required", last)
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {"unknown": "无变化"}},
+        }), "knowledge_reason_invalid", "ID")
+        reasons[last] = "第四项无需修改"
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **session, "project_root": self.project, "requirement_results": [], "revision": "wrong",
+            "knowledge_unchanged": {task: reasons},
+        }), "revision_mismatch", "requirements.list_readonly")
+        status = self.data(await self.call(0, "workflow.checkpoint", session))
+        self.assertEqual(status["knowledge_review"][task], first)
+        self.assertNotIn("knowledge_state", status["tasks"][0])
+        rev = self.data(await self.call(0, "requirements.list", {
+            "project_root": self.project, "session_id": "session-a",
+        }))["revision"]
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "revision": rev, "knowledge_unchanged": {task: reasons},
+        }))["requirements_passed"])
+        self.assertIn(last, str(Coordinator(self.database).events(self.project)))
+
+    @with_clients
+    async def test_review_paging_stays_stable_after_updates(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        rows = {}
+        for i in range(4):
+            rows[f"规格 {i}"] = self.data(await self.call(0, "knowledge.upsert", {
+                "project_root": self.project, "kind": "spec", "title": f"规格 {i}",
+                "content": "不自动返回正文", "related_paths": ["order.py"],
+            }))["report"]
+        task = await self.add_task("调整规格 0、规格 1、规格 2、规格 3")
+        await self.claim(0)
+        first = (await self.finish_review_task(task, changed_paths=["order.py"]))["knowledge_review"][task]
+        shown = [item["id"] for item in first["items"]]
+        self.assertEqual(len(shown), 3)
+        remaining = [row["id"] for row in rows.values() if row["id"] not in shown]
+        title, done = next((title, row) for title, row in rows.items() if row["id"] == shown[0])
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": title, "content": "新规则",
+            "related_paths": ["order.py"], "entry_id": done["id"], "revision": done["revision"],
+        }))
+        second = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offset": first["next_offset"],
+        }))["knowledge_review"][task]
+        self.assertEqual([item["id"] for item in second["items"]], remaining)
+        beyond = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offset": 50,
+        }))["knowledge_review"][task]
+        self.assertEqual({item["id"] for item in beyond["items"]},
+                         {row["id"] for row in rows.values()} - {done["id"]})
+
+    @with_clients
+    async def test_review_paging_restarts_when_offset_tail_is_resolved(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        rows = {}
+        for i in range(4):
+            rows[f"规格 {i}"] = self.data(await self.call(0, "knowledge.upsert", {
+                "project_root": self.project, "kind": "spec", "title": f"规格 {i}",
+                "content": "不自动返回正文", "related_paths": ["order.py"],
+            }))["report"]
+        task = await self.add_task("调整规格 0、规格 1、规格 2、规格 3")
+        await self.claim(0)
+        first = (await self.finish_review_task(task, changed_paths=["order.py"]))["knowledge_review"][task]
+        shown = {item["id"] for item in first["items"]}
+        self.assertEqual(len(shown), 3)
+        title, tail = next((title, row) for title, row in rows.items() if row["id"] not in shown)
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": title, "content": "新规则",
+            "related_paths": ["order.py"], "entry_id": tail["id"], "revision": tail["revision"],
+        }))
+        restarted = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offset": first["next_offset"],
+        }))["knowledge_review"][task]
+        self.assertEqual({item["id"] for item in restarted["items"]}, shown)
+
+    @with_clients
+    async def test_checkpoint_validates_knowledge_paging_arguments(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        delivery = {"project_root": self.project, "requirement_results": []}
+        for extra in ({"knowledge_offset": 1}, {"knowledge_offsets": {"TASK-001": 1}}):
+            with self.subTest(extra=extra):
+                self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+                    **session, **delivery, **extra,
+                }), "knowledge_offset_invalid", "仅状态检查")
+        for extra in ({"knowledge_offset": -1}, {"knowledge_offsets": {"TASK-001": -1}}):
+            with self.subTest(extra=extra):
+                self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+                    **session, **extra,
+                }), "knowledge_offset_invalid", "非负")
+                self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+                    **session, **delivery, **extra,
+                }), "knowledge_offset_invalid", "非负")
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **session, **delivery, "knowledge_offsets": {"TASK-001": 0},
+        }))["requirements_passed"])
+        self.data(await self.call(0, "workflow.checkpoint", session))
+
+    @with_clients
+    async def test_complete_and_checkpoint_paging_use_same_slots(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        rows = {}
+        for i in range(6):
+            rows[f"规格 {i}"] = self.data(await self.call(0, "knowledge.upsert", {
+                "project_root": self.project, "kind": "spec", "title": f"规格 {i}",
+                "content": "不自动返回正文", "related_paths": ["order.py"],
+            }))["report"]
+        task = await self.add_task("调整规格 0、规格 1、规格 2、规格 3、规格 4、规格 5")
+        await self.claim(0)
+        title, done = min(rows.items(), key=lambda pair: pair[1]["id"])
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": title, "content": "新规则",
+            "related_paths": ["order.py"], "entry_id": done["id"], "revision": done["revision"],
+        }))
+        page1 = (await self.finish_review_task(task, changed_paths=["order.py"]))["knowledge_review"][task]
+        shown = [item["id"] for item in page1["items"]]
+        page2 = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offset": page1["next_offset"],
+        }))["knowledge_review"][task]
+        second = [item["id"] for item in page2["items"]]
+        self.assertFalse(set(shown) & set(second))
+        expected = {row["id"] for row in rows.values()} - {done["id"]}
+        self.assertEqual(set(shown) | set(second), expected)
+
+    @with_clients
+    async def test_multiple_tasks_page_with_individual_offsets(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        rows = {}
+        for group in ("甲规格", "乙规格"):
+            for i in range(5 if group == "甲规格" else 6):
+                title = f"{group} {i}"
+                rows[title] = self.data(await self.call(0, "knowledge.upsert", {
+                    "project_root": self.project, "kind": "spec", "title": title,
+                    "content": "不自动返回正文", "related_paths": ["order.py"],
+                }))["report"]
+        first = await self.add_task("调整" + "、".join(f"甲规格 {i}" for i in range(5)))
+        second = await self.add_task("调整" + "、".join(f"乙规格 {i}" for i in range(6)))
+        self.assertEqual(first, await self.claim(0))
+        hints = (await self.finish_review_task(first, changed_paths=["order.py"]))["knowledge_review"]
+        self.assertEqual(hints[first]["next_offset"], 3)
+        self.assertEqual(second, await self.claim(0))
+        second_rows = {title: row for title, row in rows.items() if title.startswith("乙规格")}
+        updated = sorted(second_rows.items(), key=lambda pair: pair[1]["id"])[:2]
+        for title, row in updated:
+            self.data(await self.call(0, "knowledge.upsert", {
+                "project_root": self.project, "kind": "spec", "title": title, "content": "新规则",
+                "related_paths": ["order.py"], "entry_id": row["id"], "revision": row["revision"],
+            }))
+        hints.update((await self.finish_review_task(second, changed_paths=["order.py"]))["knowledge_review"])
+        offsets = {task: hint["next_offset"] for task, hint in hints.items()}
+        self.assertNotEqual(offsets[first], offsets[second])
+        shown = {task: {item["id"] for item in hint["items"]} for task, hint in hints.items()}
+        page = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offsets": offsets,
+        }))["knowledge_review"]
+        expected = {
+            first: {row["id"] for title, row in rows.items() if title.startswith("甲规格")},
+            second: {row["id"] for title, row in second_rows.items()} - {row["id"] for _, row in updated},
+        }
+        for task in (first, second):
+            rest = {item["id"] for item in page[task]["items"]}
+            self.assertFalse(shown[task] & rest)
+            self.assertEqual(shown[task] | rest, expected[task])
+        fallback = self.data(await self.call(0, "workflow.checkpoint", {
+            **session, "knowledge_offsets": {first: offsets[first]},
+        }))["knowledge_review"]
+        self.assertEqual({item["id"] for item in fallback[first]["items"]}, expected[first] - shown[first])
+        self.assertEqual({item["id"] for item in fallback[second]["items"]}, shown[second])
+
+    @with_clients
+    async def test_review_nested_sources_only_related_and_explicit_scope(self):
+        root = self.review_project()
+        file = root / "src/lib/cache.py"
+        file.parent.mkdir(parents=True)
+        file.write_text("v1")
+        for title in ("缓存过期", "日志格式", "图片尺寸", "导出历史"):
+            self.data(await self.call(0, "knowledge.upsert", {
+                "project_root": self.project, "kind": "spec", "title": title,
+                "content": "默认 10 天", "related_paths": ["src"],
+            }))
+        task = await self.add_task("缓存过期")
+        await self.claim(0)
+        file.write_text("v2 edited")
+        result = await self.finish_review_task(task)
+        self.assertEqual([r["title"] for r in result["knowledge_review"][task]["items"]], ["缓存过期"])
+        for title, paths in [("修复缓存过期", ["other.py"]), ("实现已记录的规则", None)]:
+            task = await self.add_task(title)
+            await self.claim(0)
+            file.write_text(title)
+            self.assertNotIn("knowledge_review", await self.finish_review_task(task, changed_paths=paths))
+
+    @with_clients
+    async def test_review_new_policy_from_acceptance_and_verification(self):
+        self.review_project()
+        for title, criteria, verification in [
+            ("调整事件保留期限", "功能通过", "完成"),
+            ("存储清理", "备份从 7 天改为 30 天", "完成"),
+            ("恢复配置", "功能通过", "默认重试次数由 3 调整为 5"),
+        ]:
+            task = self.data(await self.call(0, "tasks.add", {
+                "project": self.project, "title": title, "acceptance_criteria": [criteria],
+            }))["task_id"]
+            await self.claim(0)
+            result = await self.finish_review_task(task, verification=verification)
+            self.assertEqual(result["knowledge_review"][task]["items"], [{"kind": "spec"}])
+
+    @with_clients
+    async def test_broken_knowledge_can_be_claimed_for_repair(self):
+        root = self.review_project()
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("invalid")
+        task = await self.add_task("修复损坏的文档")
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A"}
+        claim = self.data(await self.call(0, "tasks.claim", params))
+        self.assertEqual(claim["task_id"], task)
+        self.assertIn("forest.validate", claim["warning"])
+        done = self.data(await self.call(0, "tasks.complete", {**params, "verification": "验证"}))
+        self.assertTrue(done["ok"])
+        self.assertIn("knowledge_invalid", done["warning"])
+
+    @with_clients
+    async def test_invalid_forest_config_defers_review_with_warning(self):
+        root = self.review_project()
+        (root / ".doc-forest.yml").write_text("schema_version: [broken\n")
+        task = await self.add_task("新增订单架构决策")
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A"}
+        claim = self.data(await self.call(0, "tasks.claim", params))
+        self.assertEqual(claim["task_id"], task)
+        self.assertIn("knowledge_invalid", claim["warning"])
+        self.assertIn("forest.validate", claim["warning"])
+        done = self.data(await self.call(0, "tasks.complete", {**params, "verification": "验证"}))
+        self.assertTrue(done["ok"])
+        self.assertIn("knowledge_invalid", done["warning"])
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a", "project_root": self.project,
+            "requirement_results": [],
+        }), "knowledge_invalid", "forest.validate")
+
+    @with_clients
+    async def test_read_only_observation_protects_existing_mirror_without_disk_marker(self):
+        root = self.review_project()
+        forest_knowledge.upsert(root, self.base / "external", "scenario", "订单重试", "一次")
+        args = {"project_root": self.project}
+        read = self.data(await self.call(0, "knowledge.read", {**args, "task": "订单重试"}))
+        self.assertIn("订单重试", str(read))
+        self.assertFalse((self.database.parent / "knowledge").exists())
+        mirror = root / ".doc-forest"
+        mirror.rename(self.base / "offline")
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", {
+            **args, "kind": "scenario", "title": "新条目", "content": "二次",
+        }), "knowledge_invalid", ".doc-forest")
+        self.assertFalse(mirror.exists())
+
+    @with_clients
+    async def test_missing_mirror_does_not_establish_empty_claim_baseline(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        mirror = root / ".doc-forest"
+        moved = mirror.rename(self.base / "offline")
+        await self.stop_server()
+        await self.start_server()
+        await self.open_clients()
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "新条目", "content": "二次",
+        }), "knowledge_invalid", ".doc-forest")
+        self.assertFalse(mirror.exists())
+        self.assert_tool_error(await self.call(0, "knowledge.read", {
+            "project_root": self.project, "task": "订单重试",
+        }), "knowledge_invalid", ".doc-forest")
+        report = self.data(await self.call(0, "forest.locate_readonly", {
+            "project_root": self.project, "task": "订单重试",
+        }))["report"]
+        self.assertIn("knowledge_error", report)
+        claimed = self.data(await self.call(0, "tasks.add", {
+            "project": self.project, "title": "修改订单重试", "acceptance_criteria": ["验证"],
+            "agent": "A", "session_id": "session-a",
+        }))
+        self.assertIn("knowledge_invalid", claimed.get("warning", ""))
+        moved.rename(mirror)
+        (root / "order.py").write_text("changed")
+        done = await self.finish_review_task(claimed["task_id"], changed_paths=["order.py"])
+        self.assertIn("knowledge_review", done)
+        mirror.rename(moved)
+        args = {"project": self.project, "session_id": "session-a"}
+        status = self.data(await self.call(0, "workflow.checkpoint", args))
+        self.assertIn("knowledge_invalid", status.get("warning", ""))
+        moved.rename(mirror)
+        restored = self.data(await self.call(0, "workflow.checkpoint", args))
+        self.assertEqual(restored["knowledge_review"], done["knowledge_review"])
+
+    @with_clients
+    async def test_config_directory_defers_review_until_repaired(self):
+        root = self.review_project()
+        config = root / ".doc-forest.yml"
+        saved = config.rename(root / "saved.yml")
+        config.mkdir()
+        task = await self.add_task("新增订单架构决策")
+        claimed = self.data(await self.call(0, "tasks.claim", {
+            "project": self.project, "task_id": task, "session_id": "session-a", "agent": "A",
+        }))
+        self.assertIn("knowledge_invalid", claimed.get("warning", ""))
+        done = await self.finish_review_task(task)
+        self.assertIn("knowledge_invalid", done.get("warning", ""))
+        self.assert_tool_error(await self.call(0, "forest.validate", {"project_root": self.project}),
+                               "forest_config_invalid", ".doc-forest.yml")
+        args = {"project": self.project, "session_id": "session-a"}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **args, "project_root": self.project, "requirement_results": [],
+        }), "knowledge_invalid", "forest.validate")
+        config.rmdir()
+        saved.rename(config)
+        status = self.data(await self.call(0, "workflow.checkpoint", args))
+        self.assertIn(task, status["knowledge_review"])
+
+    @with_clients
+    async def test_unavailable_project_does_not_disable_forest(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        moved = root.rename(self.base / "offline")
+        done = await self.finish_review_task(task, changed_paths=["order.py"])
+        self.assertIn("knowledge_invalid", done.get("warning", ""))
+        args = {"project": self.project, "session_id": "session-a"}
+        status = self.data(await self.call(0, "workflow.checkpoint", args))
+        self.assertIn("knowledge_invalid", status.get("warning", ""))
+        moved.rename(root)
+        status = self.data(await self.call(0, "workflow.checkpoint", args))
+        self.assertIn(task, status["knowledge_review"])
+
+    @with_clients
+    async def test_offline_completion_scans_once_on_recovery(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        args = {"project": self.project, "session_id": "session-a"}
+        for changed in (False, True):
+            task = await self.add_task("检查订单重试")
+            await self.claim(0)
+            if changed:
+                (root / "order.py").write_text("actual change")
+            moved = root.rename(self.base / "offline")
+            done = await self.finish_review_task(task)
+            self.assertIn("knowledge_invalid", done.get("warning", ""))
+            moved.rename(root)
+            status = self.data(await self.call(0, "workflow.checkpoint", args))
+            self.assertEqual(task in status.get("knowledge_review", {}), changed)
+            self.assertIn("knowledge_scan_partial", status.get("warning", ""))
+            (root / "order.py").write_text("later")
+            again = self.data(await self.call(0, "workflow.checkpoint", args))
+            self.assertEqual(again.get("knowledge_review"), status.get("knowledge_review"))
+
+    @with_clients
+    async def test_dangling_config_link_preserves_pending_review(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        done = await self.finish_review_task(task, changed_paths=["order.py"])
+        config = root / ".doc-forest.yml"
+        saved = config.rename(root / "saved.yml")
+        try:
+            config.symlink_to(root / "missing.yml")
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable")
+        scope = {"session_id": "session-a", "project_root": self.project}
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        self.assert_tool_error(await self.call(0, "tasks.accept", {
+            "project": self.project, **scope, "task_ids": [task], "revision": rev,
+            "evidence": "已验证", "requirement_results": [],
+        }), "knowledge_invalid", "forest.validate")
+        self.assert_tool_error(await self.call(0, "forest.validate", {"project_root": self.project}),
+                               "forest_config_invalid", ".doc-forest.yml")
+        config.unlink()
+        saved.rename(config)
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertEqual(status["knowledge_review"], done["knowledge_review"])
+
+    def disable_forest(self, root):
+        (root / ".doc-forest.yml").unlink()
+        (root / ".doc-forest").rename(self.base / "disabled-forest")
+
+    @with_clients
+    async def test_disabled_forest_clears_residual_review_for_delivery_and_accept(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("changed")
+        done = await self.finish_review_task(task, changed_paths=["order.py"])
+        self.assertIn("knowledge_review", done)
+        self.disable_forest(root)
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertNotIn("knowledge_review", status)
+        scope = {"session_id": "session-a", "project_root": self.project}
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        accepted = self.data(await self.call(0, "tasks.accept", {
+            "project": self.project, **scope, "task_ids": [task], "revision": rev,
+            "evidence": "已验证", "requirement_results": [],
+        }))
+        self.assertTrue(accepted["ok"])
+        tasks = self.data(await self.call(0, "tasks.list", {"project": self.project}))["tasks"]
+        self.assertEqual(tasks[0]["status"], "accepted")
+
+    @with_clients
+    async def test_complete_after_disabling_forest_skips_review(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        self.disable_forest(root)
+        (root / "order.py").write_text("changed")
+        done = await self.finish_review_task(task, changed_paths=["order.py"])
+        self.assertEqual(done, {"ok": True})
+
+    @with_clients
+    async def test_release_without_claim_token_does_not_call_release(self):
+        self.review_project()
+        task = await self.add_task("任务")
+        with patch.object(Coordinator, "claim_token", return_value=None), \
+                patch.object(Coordinator, "release", side_effect=AssertionError("released")):
+            self.assert_tool_error(await self.call(0, "tasks.release", {
+                "project": self.project, "agent": "A", "task_id": task,
+                "session_id": "session-a", "reason": "等待",
+            }), "lease_lost", "tasks.claim")
+
+    @with_clients
+    async def test_legacy_working_task_can_reclaim_release_and_review(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("UPDATE tasks SET claim_id=NULL, knowledge_state=NULL WHERE id=?", (task,))
+        release = {"project": self.project, "agent": "A", "task_id": task,
+                   "session_id": "session-a", "reason": "等待"}
+        self.assert_tool_error(await self.call(0, "tasks.release", release), "lease_lost", "tasks.claim")
+        # Completing asks for a claim token before a legacy task can record a pending review.
+        self.assert_tool_error(await self.call(0, "tasks.complete", {
+            "project": self.project, "agent": "A", "task_id": task,
+            "session_id": "session-a", "verification": "已验证",
+        }), "lease_lost", "认领标识")
+        reclaimed = self.data(await self.call(0, "tasks.claim", {
+            "project": self.project, "task_id": task, "agent": "A", "session_id": "session-a",
+        }))
+        self.assertEqual(reclaimed["task_id"], task)
+        self.data(await self.call(0, "tasks.heartbeat", {
+            "project": self.project, "agent": "A", "task_id": task, "session_id": "session-a",
+        }))
+        self.assertTrue(self.data(await self.call(0, "tasks.release", release))["ok"])
+
+    @with_clients
+    async def test_forest_enabled_after_claim_reviews_on_complete(self):
+        root = (self.base / "late-forest").resolve()
+        root.mkdir()
+        self.project = str(root)
+        (root / "order.py").write_text("before")
+        task = self.data(await self.call(0, "tasks.add", {
+            "project": self.project, "title": "修改订单重试", "acceptance_criteria": ["验证"],
+            "agent": "A", "session_id": "session-a",
+        }))["task_id"]
+        (root / ".doc-forest.yml").write_bytes((SCRIPTS.parent / "assets/doc-forest.yml").read_bytes())
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "一次", "related_paths": ["order.py"],
+        }))
+        (root / "order.py").write_text("after")
+        done = await self.finish_review_task(task)
+        self.assertIn("knowledge_review", done)
+
+    @with_clients
+    async def test_complete_and_release_map_sqlite_errors_to_state_busy(self):
+        self.review_project()
+        task = await self.add_task("任务")
+        await self.claim(0)
+        with patch.object(Coordinator, "claim_token", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assert_tool_error(await self.call(0, "tasks.release", {
+                "project": self.project, "agent": "A", "task_id": task,
+                "session_id": "session-a", "reason": "等待",
+            }), "state_busy", "database is locked")
+        with patch.object(Coordinator, "knowledge_baseline",
+                          side_effect=sqlite3.OperationalError("database is locked")):
+            self.assert_tool_error(await self.call(0, "tasks.complete", {
+                "project": self.project, "agent": "A", "task_id": task,
+                "session_id": "session-a", "verification": "已验证",
+            }), "state_busy", "database is locked")
+
+    @with_clients
+    async def test_invalid_changed_paths_still_rejected(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A",
+                  "verification": "验证", "changed_paths": [".git/config"]}
+        self.assert_tool_error(await self.call(0, "tasks.complete", params), "knowledge_invalid", "changed_paths")
+
+    @with_clients
+    async def test_complete_accepts_posix_only_changed_paths(self):
+        if os.name == "nt":
+            self.skipTest("POSIX-only file names")
+        self.review_project()
+        task = await self.add_task("修复订单重试")
+        await self.claim(0)
+        done = await self.finish_review_task(task, changed_paths=["docs/v1:notes.md", "assets/icon.", "dir\\file.py"])
+        self.assertTrue(done["ok"])
+
+    @with_clients
+    async def test_status_checkpoint_survives_broken_knowledge(self):
+        root = self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        self.assertIn("knowledge_review", await self.finish_review_task(task))
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True)
+        broken.write_text("invalid")
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertIn(task, [item["id"] for item in status["tasks"]])
+        self.assertIn("knowledge_invalid", status["warning"])
+
+    @with_clients
+    async def test_retry_accepts_reasons_for_resolved_items(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策；新增库存架构决策")
+        await self.claim(0)
+        items = (await self.finish_review_task(task))["knowledge_review"][task]["items"]
+        reasons = {item["key"]: "暂不记录" for item in items}
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "adr", "title": "订单存储", "content": "采用事件流",
+        }))
+        args = {"project": self.project, "project_root": self.project, "session_id": "session-a",
+                "requirement_results": []}
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **args, "knowledge_unchanged": {task: reasons},
+        }))["requirements_passed"])
+
+    @with_clients
+    async def test_broken_claim_still_reviews_related_entry_after_repair(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        task = await self.add_task("修复订单重试")
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A"}
+        claim = self.data(await self.call(0, "tasks.claim", params))
+        self.assertIn("forest.validate", claim["warning"])
+        broken.unlink()
+        (root / "order.py").write_text("after")
+        done = self.data(await self.call(0, "tasks.complete", {**params, "verification": "已验证"}))
+        self.assertTrue(done["ok"])
+        self.assertIn(row["id"], str(done["knowledge_review"]))
+
+    @with_clients
+    async def test_review_only_checkpoint_does_not_gate_cross_session_tasks(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        self.assertIn("knowledge_review", await self.finish_review_task(task))
+        scope = {"project_root": self.project, "session_id": "session-b"}
+        rev = self.data(await self.call(1, "requirements.list", scope))["revision"]
+        result = self.data(await self.call(1, "workflow.checkpoint", {
+            "project": self.project, **scope, "revision": rev, "requirement_results": [],
+            "task_ids": [task],
+        }))
+        self.assertTrue(result["requirements_passed"])
+        self.assertNotIn("knowledge_review", result)
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertIn(task, status["knowledge_review"])
+
+    @with_clients
+    async def test_kind_level_reason_may_cite_existing_entry_id(self):
+        self.review_project()
+        entry = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "现有订单配额", "content": "订单配额 10",
+            "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("新增订单配额规则")
+        await self.claim(0)
+        done = await self.finish_review_task(task)
+        self.assertEqual(done["knowledge_review"][task]["items"], [{"kind": "spec"}])
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        result = self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {entry["id"]: "已有订单配额规则覆盖"}},
+        }))
+        self.assertTrue(result["requirements_passed"])
+        quota = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "订单配额管理", "content": "配额 10",
+            "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("新增订单配额规则")
+        await self.claim(0)
+        done = await self.finish_review_task(task)
+        self.assertEqual(done["knowledge_review"][task]["items"], [{"kind": "spec"}])
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "订单配额管理", "content": "配额 20",
+            "related_paths": ["order.py"], "entry_id": quota["id"], "revision": quota["revision"],
+        }))
+        rev = self.data(await self.call(0, "requirements.list", {
+            "project_root": self.project, "session_id": "session-a",
+        }))["revision"]
+        result = self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "revision": rev, "knowledge_unchanged": {task: {quota["id"]: "已更新配额管理"}},
+        }))
+        self.assertTrue(result["requirements_passed"])
+
+    @with_clients
+    async def test_subject_level_checks_reject_cited_entry_ids(self):
+        self.review_project()
+        entry = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "adr", "title": "已有决策", "content": "采用事件流",
+        }))["report"]
+        task = await self.add_task("新增订单和库存两项架构决策")
+        await self.claim(0)
+        done = await self.finish_review_task(task)
+        keys = [item["key"] for item in done["knowledge_review"][task]["items"]]
+        self.assertTrue(keys and all(key.startswith("adr#") for key in keys))
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {entry["id"]: "已有决策覆盖"}},
+        }), "knowledge_reason_invalid", "key")
+
+    @with_clients
+    async def test_complete_with_broken_forest_keeps_baseline_review(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        done = await self.finish_review_task(task)
+        self.assertTrue(done["ok"])
+        self.assertIn("knowledge_invalid", done["warning"])
+        broken.unlink()
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", row["id"])
+
+    @with_clients
+    async def test_deferred_review_rechecks_named_entries_for_unknown_baseline(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        task = await self.add_task("修改订单重试")
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A"}
+        self.assertIn("forest.validate", self.data(await self.call(0, "tasks.claim", params))["warning"])
+        done = self.data(await self.call(0, "tasks.complete", {**params, "verification": "已验证"}))
+        self.assertTrue(done["ok"])
+        self.assertIn("forest.validate", done["warning"])
+        broken.unlink()
+        (root / "order.py").write_text("after")
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", row["id"])
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试", "content": "重试两次",
+            "related_paths": ["order.py"], "entry_id": row["id"], "revision": row["revision"],
+        }))
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", delivery))["requirements_passed"])
+
+    @with_clients
+    async def test_deferred_review_keeps_new_policy_checks(self):
+        root = self.review_project()
+        task = await self.add_task("新增订单配额规则")
+        await self.claim(0)
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        done = await self.finish_review_task(task)
+        self.assertTrue(done["ok"])
+        self.assertIn("forest.validate", done["warning"])
+        broken.unlink()
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", '"kind": "spec"')
+
+    @with_clients
+    async def test_deferred_review_keeps_changed_paths(self):
+        root = self.review_project()
+        (root / "other.py").write_text("v1")
+        first = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        second = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "缓存刷新",
+            "content": "仅刷新一次", "related_paths": ["other.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试和缓存刷新")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        (root / "other.py").write_text("after")
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        done = await self.finish_review_task(task, changed_paths=["order.py"])
+        self.assertTrue(done["ok"])
+        self.assertIn("forest.validate", done["warning"])
+        broken.unlink()
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))["knowledge_review"][task]
+        self.assertEqual([item["id"] for item in status["items"]], [first["id"]])
+        self.assertNotIn(second["id"], str(status))
+
+    @with_clients
+    async def test_deferred_review_normalizes_string_changed_paths(self):
+        root = self.review_project()
+        (root / "other.py").write_text("v1")
+        first = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        second = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "缓存刷新",
+            "content": "仅刷新一次", "related_paths": ["other.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试和缓存刷新")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        (root / "other.py").write_text("after")
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        done = await self.finish_review_task(task, changed_paths="order.py")
+        self.assertTrue(done["ok"])
+        self.assertIn("forest.validate", done["warning"])
+        broken.unlink()
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))["knowledge_review"][task]
+        self.assertEqual([item["id"] for item in status["items"]], [first["id"]])
+        self.assertNotIn(second["id"], str(status))
+
+    @with_clients
+    async def test_deferred_review_uses_completion_stamps(self):
+        root = self.review_project()
+        (root / "report.py").write_text("v1")
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "报表导出",
+            "content": "仅导出一次", "related_paths": ["report.py"],
+        }))
+        task = await self.add_task("检查报表导出")
+        await self.claim(0)
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        self.assertTrue((await self.finish_review_task(task))["ok"])
+        (root / "report.py").write_text("later")
+        broken.unlink()
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertNotIn("knowledge_review", status)
+
+    @with_clients
+    async def test_deferred_review_surfaces_scan_warning(self):
+        root = self.review_project()
+        (root / "assets").mkdir()
+        (root / "assets/a.txt").write_text("a")
+        (root / "assets/b.txt").write_text("b")
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "资源清单",
+            "content": "仅两项", "related_paths": ["assets"],
+        }))
+        with patch.object(forest_knowledge, "DIRECTORY_LIMIT", 1):
+            task = await self.add_task("检查资源清单")
+            await self.claim(0)
+            broken = root / ".doc-forest/.doc-forest/broken.md"
+            broken.parent.mkdir(parents=True, exist_ok=True)
+            broken.write_text("invalid")
+            done = await self.finish_review_task(task)
+            self.assertTrue(done["ok"])
+            broken.unlink()
+            status = self.data(await self.call(0, "workflow.checkpoint", {
+                "project": self.project, "session_id": "session-a",
+            }))
+        self.assertIn("knowledge_scan_partial", status.get("warning", ""))
+
+    @with_clients
+    async def test_deferred_warning_survives_failed_delivery(self):
+        root = self.review_project()
+        (root / "assets").mkdir()
+        (root / "assets/a.txt").write_text("a")
+        (root / "assets/b.txt").write_text("b")
+        entry = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "资源清单",
+            "content": "仅两项", "related_paths": ["assets"],
+        }))["report"]
+        with patch.object(forest_knowledge, "DIRECTORY_LIMIT", 1):
+            task = await self.add_task("修改资源清单")
+            await self.claim(0)
+            broken = root / ".doc-forest/.doc-forest/broken.md"
+            broken.parent.mkdir(parents=True, exist_ok=True)
+            broken.write_text("invalid")
+            self.assertTrue((await self.finish_review_task(task))["ok"])
+            broken.unlink()
+            delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                        "requirement_results": []}
+            first = await self.call(0, "workflow.checkpoint", delivery)
+            self.assertTrue(first.is_error)
+            self.assertIn("knowledge_scan_partial", str(first))
+            result = self.data(await self.call(0, "workflow.checkpoint", {
+                **delivery, "knowledge_unchanged": {task: {entry["id"]: "仅修改说明"}},
+            }))
+        self.assertIn("knowledge_scan_partial", result.get("warning", ""))
+
+    @with_clients
+    async def test_deferred_empty_result_is_frozen(self):
+        root = self.review_project()
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        task = await self.add_task("检查订单重试")
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A"}
+        self.assertIn("forest.validate", self.data(await self.call(0, "tasks.claim", params))["warning"])
+        self.assertTrue((await self.finish_review_task(task))["ok"])
+        broken.unlink()
+        status = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a",
+        }))
+        self.assertNotIn("knowledge_review", status)
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "订单重试", "content": "一次",
+            "related_paths": ["order.py"],
+        }))
+        result = self.data(await self.call(0, "workflow.checkpoint", {
+            "project": self.project, "session_id": "session-a", "project_root": self.project,
+            "requirement_results": [],
+        }))
+        self.assertTrue(result["requirements_passed"])
+        self.assertNotIn("knowledge_review", result)
+
+    @with_clients
+    async def test_deferred_path_only_hint_is_not_replayed(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("重构模块")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        self.assertTrue((await self.finish_review_task(task, changed_paths=["order.py"]))["ok"])
+        broken.unlink()
+        session = {"project": self.project, "session_id": "session-a"}
+        first = self.data(await self.call(0, "workflow.checkpoint", session))
+        self.assertIn("knowledge_hint", first.get("warning", ""))
+        replay = self.data(await self.call(0, "workflow.checkpoint", session))
+        self.assertIn("knowledge_hint", replay.get("warning", ""))
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试", "content": "重试两次",
+            "related_paths": ["order.py"], "entry_id": row["id"], "revision": row["revision"],
+        }))
+        second = self.data(await self.call(0, "workflow.checkpoint", session))
+        self.assertNotIn("knowledge_hint", second.get("warning", ""))
+
+    @with_clients
+    async def test_invalid_changed_paths_rejected_without_forest(self):
+        self.project = str(self.base.resolve())
+        task = await self.add_task("调整导出")
+        await self.claim(0)
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A",
+                  "verification": "验证", "changed_paths": ["../outside"]}
+        self.assert_tool_error(await self.call(0, "tasks.complete", params), "knowledge_invalid", "changed_paths")
+
+    @with_clients
+    async def test_reaccept_with_reasons_clears_knowledge_review(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        done = await self.finish_review_task(task, changed_paths=["order.py"])
+        self.assertIn(row["id"], str(done["knowledge_review"]))
+        scope = {"project_root": self.project, "session_id": "session-a"}
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        result = self.data(await self.call(0, "tasks.accept", {
+            **scope, "project": self.project, "task_ids": [task], "evidence": "回归通过",
+            "revision": rev, "requirement_results": [],
+            "knowledge_unchanged": {task: {row["id"]: "仅调整实现"}},
+        }))
+        self.assertTrue(result["ok"])
+        self.assertNotIn("knowledge_review", result)
+        reasons = {task: {row["id"]: "仅调整实现"}}
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **scope, "project": self.project, "revision": rev, "requirement_results": [],
+            "knowledge_unchanged": reasons,
+        }))["requirements_passed"])
+        self.assertEqual(self.data(await self.call(0, "tasks.clean_accepted", {
+            "project": self.project,
+        }))["removed"], [task])
+        rev = self.data(await self.call(0, "requirements.list", scope))["revision"]
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **scope, "project": self.project, "revision": rev, "requirement_results": [],
+            "knowledge_unchanged": reasons,
+        }))["requirements_passed"])
+
+    @with_clients
+    async def test_broken_claim_edit_shortcut_after_repair(self):
+        root = self.review_project()
+        record = {"project_root": self.project, "title": "订单重试", "content": "一次",
+                  "kind": "scenario", "related_paths": ["order.py"]}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        broken = root / ".doc-forest/.doc-forest/broken.md"
+        broken.parent.mkdir(parents=True, exist_ok=True)
+        broken.write_text("invalid")
+        added = self.data(await self.call(0, "tasks.add", {
+            "project": self.project, "agent": "A", "session_id": "session-a",
+            "title": "修改订单重试", "acceptance_criteria": ["验证"],
+        }))
+        self.assertIn("forest.validate", added.get("warning", ""))
+        task = added["task_id"]
+        broken.unlink()
+        self.data(await self.call(0, "knowledge.read", {
+            "project_root": self.project, "entry_id": row["id"], "session_id": "session-a", "task_id": task,
+        }))
+        changed = self.data(await self.call(0, "knowledge.upsert", {
+            **record, "entry_id": row["id"], "content": "两次",
+            "agent": "A", "session_id": "session-a", "task_id": task,
+        }))["report"]
+        self.assertNotEqual(changed["revision"], row["revision"])
+
+    @with_clients
+    async def test_reasons_for_already_resolved_task_are_ignored(self):
+        root = self.review_project()
+        entry = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        self.assertIn(entry["id"], str((await self.finish_review_task(task, changed_paths=["order.py"]))["knowledge_review"]))
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        reasons = {task: {entry["id"]: "仅调整实现"}}
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": reasons,
+        }))["requirements_passed"])
+        rev = self.data(await self.call(0, "requirements.list", {
+            "project_root": self.project, "session_id": "session-a",
+        }))["revision"]
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "revision": rev, "knowledge_unchanged": reasons,
+        }))["requirements_passed"])
+
+    @with_clients
+    async def test_corrupt_baseline_or_criteria_reports_state_invalid(self):
+        self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("UPDATE tasks SET knowledge_state='not json' WHERE id=?", (task,))
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A",
+                  "verification": "已验证"}
+        self.assert_tool_error(await self.call(0, "tasks.complete", params), "state_invalid", "知识基线")
+        for corrupt in ("null", "[]", '{"foo": 1}', '{"entries": [], "paths": {}}'):
+            with sqlite3.connect(self.database) as connection:
+                connection.execute("UPDATE tasks SET knowledge_state=? WHERE id=?", (corrupt, task))
+            with self.subTest(baseline=corrupt):
+                self.assert_tool_error(await self.call(0, "tasks.complete", params), "state_invalid", "知识基线")
+        baseline = json.dumps({"entries": {}, "paths": {}, "incomplete": False})
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("UPDATE tasks SET knowledge_state=?, acceptance_criteria='null' WHERE id=?",
+                               (baseline, task))
+        self.assert_tool_error(await self.call(0, "tasks.complete", params), "state_invalid", "格式无效")
+
+    @with_clients
+    async def test_complete_without_claim_keeps_specific_knowledge_message(self):
+        self.review_project()
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        baseline = json.dumps({"entries": {}, "paths": {}, "incomplete": False})
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("UPDATE tasks SET knowledge_state=?, claim_id=NULL WHERE id=?", (baseline, task))
+        params = {"project": self.project, "task_id": task, "session_id": "session-a", "agent": "A",
+                  "verification": "已验证"}
+        self.assert_tool_error(await self.call(0, "tasks.complete", params), "lease_lost", "认领标识")
+
+    @with_clients
+    async def test_corrupt_done_knowledge_state_reports_state_invalid(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        self.assertIn("knowledge_review", await self.finish_review_task(task, changed_paths=["order.py"]))
+        for corrupt in ("not json", "[]", '{"spec": 5}'):
+            with sqlite3.connect(self.database) as connection:
+                connection.execute("UPDATE tasks SET knowledge_state=? WHERE id=?", (corrupt, task))
+            with self.subTest(state=corrupt):
+                status = self.data(await self.call(0, "workflow.checkpoint", {
+                    "project": self.project, "session_id": "session-a",
+                }))
+                self.assertIn("state_invalid", status.get("warning", ""))
+                delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                            "requirement_results": []}
+                self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                                       "state_invalid", "知识复核状态损坏")
+
+    @with_clients
+    async def test_entry_created_during_task_is_not_pending(self):
+        self.review_project()
+        task = await self.add_task("修改导出格式")
+        await self.claim(0)
+        record = {"project_root": self.project, "kind": "spec", "title": "导出格式",
+                  "content": "导出为 CSV", "related_paths": ["order.py"]}
+        created = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        scope = {"project_root": self.project, "session_id": "session-a", "task_id": task}
+        self.data(await self.call(0, "knowledge.read", {**scope, "entry_id": created["id"]}))
+        edited = self.data(await self.call(0, "knowledge.upsert", {
+            **record, "entry_id": created["id"], "content": "导出为 TSV",
+            "agent": "A", "session_id": "session-a", "task_id": task,
+        }))["report"]
+        self.assertNotEqual(edited["revision"], created["revision"])
+        self.assertEqual(await self.finish_review_task(task), {"ok": True})
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", delivery))["requirements_passed"])
+
+    @with_clients
+    async def test_non_accepting_review_maps_database_errors(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        self.assertIn("knowledge_review", await self.finish_review_task(task, changed_paths=["order.py"]))
+
+        @contextmanager
+        def broken(*args, **kwargs):
+            raise sqlite3.OperationalError("database is locked")
+            yield
+
+        with patch.object(Coordinator, "knowledge_review", broken):
+            self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+                "project": self.project, "session_id": "session-a", "project_root": self.project,
+                "requirement_results": [],
+                "knowledge_unchanged": {task: {row["id"]: "仅调整实现"}},
+            }), "state_busy", "状态库")
+
+    @with_clients
+    async def test_shortcut_after_completion_requires_revision(self):
+        self.review_project()
+        record = {"project_root": self.project, "title": "订单重试", "content": "一次",
+                  "kind": "scenario", "related_paths": ["order.py"]}
+        row = self.data(await self.call(0, "knowledge.upsert", record))["report"]
+        task = self.data(await self.call(0, "tasks.add", {
+            "project": self.project, "agent": "A", "session_id": "session-a",
+            "title": "修改订单重试", "acceptance_criteria": ["验证"],
+        }))["task_id"]
+        scope = {"session_id": "session-a", "task_id": task}
+        self.data(await self.call(0, "knowledge.read", {
+            "project_root": self.project, **scope, "task": "订单重试",
+        }))
+        self.assertTrue((await self.finish_review_task(task))["ok"])
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", {
+            **record, **scope, "agent": "A", "entry_id": row["id"], "content": "两次",
+        }), "revision_required", "knowledge.read")
+
+    @with_clients
+    async def test_empty_knowledge_offsets_is_noop_for_delivery(self):
+        root = self.review_project()
+        row = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))["report"]
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        self.assertIn("knowledge_review", await self.finish_review_task(task, changed_paths=["order.py"]))
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": [], "knowledge_offsets": {}}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", row["id"])
+        result = self.data(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {row["id"]: "仅调整实现"}},
+        }))
+        self.assertTrue(result["requirements_passed"])
+
+    @with_clients
+    async def test_reason_validation_distinguishes_malformed_and_out_of_scope(self):
+        root = self.review_project()
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "scenario", "title": "订单重试",
+            "content": "仅重试一次", "related_paths": ["order.py"],
+        }))
+        task = await self.add_task("修改订单重试")
+        await self.claim(0)
+        (root / "order.py").write_text("after")
+        self.assertIn("knowledge_review", await self.finish_review_task(task, changed_paths=["order.py"]))
+        delivery = {"project": self.project, "session_id": "session-a", "project_root": self.project,
+                    "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {}},
+        }), "knowledge_reason_invalid", "非空映射")
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {"TASK-999": {"adr": "无变化"}},
+        }), "knowledge_reason_invalid", "不在待核对范围")
+
+    @with_clients
+    async def test_malformed_deferred_materialized_state_reports_state_invalid(self):
+        self.review_project()
+        task = await self.add_task("新增订单架构决策")
+        await self.claim(0)
+        await self.finish_review_task(task)
+        baseline = json.dumps({"entries": {}, "paths": {}, "incomplete": False})
+        good = {"deferred": baseline, "title": "新增订单架构决策", "criteria": [], "verification": "已验证",
+                "materialized": {}, "notes": []}
+        malformed = [
+            {**good, "notes": None},
+            {**good, "deferred": json.dumps({"entries": 5, "incomplete": False})},
+            {key: value for key, value in good.items() if key != "title"},
+            {key: value for key, value in good.items() if key != "criteria"},
+            {key: value for key, value in good.items() if key != "verification"},
+            {**good, "title": 5},
+            {**good, "criteria": "x"},
+            {**good, "verification": ["x"]},
+            {**good, "stamps": []},
+            {**good, "partial": "yes"},
+            {**good, "changed_paths": "order.py"},
+        ]
+        for payload in malformed:
+            with sqlite3.connect(self.database) as connection:
+                connection.execute("UPDATE tasks SET knowledge_state=? WHERE id=?",
+                                   (json.dumps(payload), task))
+            with self.subTest(payload=payload):
+                status = self.data(await self.call(0, "workflow.checkpoint", {
+                    "project": self.project, "session_id": "session-a",
+                }))
+                self.assertIn("state_invalid", status.get("warning", ""))
+
+    @with_clients
+    async def test_review_without_forest_is_inert(self):
+        self.project = str(self.base.resolve())
+        with patch("forest_knowledge.index", side_effect=AssertionError("unexpected scan")):
+            task = await self.add_task("新增架构决策")
+            self.assertEqual(await self.claim(0), task)
+            self.assertEqual(await self.finish_review_task(task), {"ok": True})
+            status = self.data(await self.call(0, "workflow.checkpoint", {
+                "project": self.project, "session_id": "session-a",
+            }))
+            self.assertNotIn("knowledge_review", status)
+        self.assertFalse((self.base / ".doc-forest").exists())
 
     @with_clients
     async def test_knowledge_delivery_is_shared_only_within_one_task(self):

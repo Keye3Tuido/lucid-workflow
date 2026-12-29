@@ -139,16 +139,17 @@ class PackageTests(unittest.TestCase):
         self.assertIn("扫描 Git 历史", text)
         self.assertIn("历史提交已覆盖成果并通过复核", text)
         self.assertIn("即使本次提交不覆盖", text)
-        self.assertIn("批量确认", text)
+        self.assertIn("无需用户确认", text)
+        self.assertNotIn("批量确认", text)
         for instructions in (text, workflow.split("## 提交前核对", 1)[1]):
             pre_commit = instructions.split("## 森林", 1)[0]
-            tables = ("当前会话任务", "历史关联任务", "待用户指定")
+            tables = ("当前会话任务", "历史关联任务", "待关注事项")
             table_positions = [pre_commit.index(title) for title in tables]
             self.assertEqual(table_positions, sorted(table_positions))
         self.assertIn("git log", workflow)
         self.assertIn("git show", workflow)
         self.assertIn("git merge-base --is-ancestor", workflow)
-        self.assertIn("符合条件时拟定验收，即使本次提交覆盖为「否」", workflow)
+        self.assertIn("符合条件时直接登记验收，即使本次提交覆盖为「否」", workflow)
         self.assertIn("已复核历史提交", workflow)
         self.assertIn(".agent-workflow-audit.jsonl", workflow)
         self.assertIn("..todos.yml.lock", workflow)

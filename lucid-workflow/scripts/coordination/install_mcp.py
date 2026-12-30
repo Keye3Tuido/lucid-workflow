@@ -38,18 +38,13 @@ def service_python(venv_directory: Path) -> Path:
     return venv_directory / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
-def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
-    state_directory = state_directory.resolve()
-    state_directory.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
-    venv_directory = state_directory / "venv"
-    python = service_python(venv_directory)
-    if not python.is_file():
-        venv.EnvBuilder(with_pip=True).create(venv_directory)
-    requirements = SKILL_ROOT / "scripts" / "coordination" / "requirements.txt"
+def ensure_dependencies(state_directory: Path, requirements: Path) -> None:
+    python = service_python(state_directory / "venv")
     digest = hashlib.sha256(requirements.read_bytes()).hexdigest()
     marker = state_directory / "requirements.sha256"
     if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != digest:
+        # An interrupted pip run must not leave a stale "already installed" marker.
+        marker.unlink(missing_ok=True)
         subprocess.run(
             [
                 str(python),
@@ -61,10 +56,21 @@ def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
                 "-r",
                 str(requirements),
             ],
-            env=environment,
+            env=os.environ.copy(),
             check=True,
         )
         marker.write_text(digest + "\n", encoding="utf-8")
+
+
+def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
+    state_directory = state_directory.resolve()
+    state_directory.mkdir(parents=True, exist_ok=True)
+    environment = os.environ.copy()
+    venv_directory = state_directory / "venv"
+    python = service_python(venv_directory)
+    if not python.is_file():
+        venv.EnvBuilder(with_pip=True).create(venv_directory)
+    ensure_dependencies(state_directory, SCRIPTS / "coordination" / "requirements.txt")
 
     completed = subprocess.run(
         [str(python), "-B", str(SCRIPTS / "install.py"), "--host", host, "--use-existing"],

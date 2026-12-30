@@ -6,6 +6,7 @@ import tarfile
 import os
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -16,12 +17,13 @@ SCRIPTS = ROOT / "lucid-workflow" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from update_skill import resolve_update, RELEASE_API, apply_package, fetch_latest_release, inspect_update, main, parse_version
+from coordination.startup_update import StartupUpdate
 
 
 class UpdateTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.base = Path(self.temporary.name)
+        self.base = Path(self.temporary.name).resolve()
         self.installed = self.base / "skills" / "lucid-workflow"
         self.installed.mkdir(parents=True)
         (self.installed / "VERSION").write_text("0.9.0\n", encoding="utf-8")
@@ -179,6 +181,99 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             apply_package(self.package(version="9.9.9"), self.installed, "v1.0.0")
         self.assertEqual((self.installed / "VERSION").read_text(encoding="utf-8").strip(), "0.9.0")
+
+    def startup(self):
+        return StartupUpdate(self.base / "state", self.installed)
+
+    def test_startup_installs_and_restarts_once_and_manual_check_bypasses_throttle(self):
+        requirements = self.installed / "scripts/coordination/requirements.txt"
+        requirements.parent.mkdir(parents=True)
+        requirements.write_text("")
+        package = self.package()
+        restart = mock.Mock()
+        with (mock.patch("update_skill.registry_release", return_value=self.release) as lookup,
+              mock.patch("update_skill.download_package", return_value=package),
+              mock.patch("update_skill.skill_from_artifact", return_value=package),
+              mock.patch.object(StartupUpdate, "_preflight"),
+              mock.patch("coordination.startup_update.verified_endpoint",
+                         return_value={"pid": os.getpid(), "service_version": "1.0.0"}) as verify):
+            first = self.startup()
+            first.run(restart)
+            restart.assert_called_once()
+            self.assertEqual((self.installed / "VERSION").read_text().strip(), "1.0.0")
+            self.assertEqual(json.loads(first.state.read_text())["status"], "restarting")
+            self.startup().run(restart)
+            self.startup().run(restart)
+            verify.assert_called_once()
+            self.assertEqual(json.loads(first.state.read_text())["status"], "updated")
+            lookup.assert_called_once()
+            restart.assert_called_once()
+            self.assertFalse(resolve_update(self.installed, "check", self.base)["update_available"])
+            self.assertEqual(lookup.call_count, 2)
+
+    def test_background_failure_is_throttled_and_keeps_installation(self):
+        with (mock.patch("update_skill.registry_release", side_effect=OSError("offline")) as lookup,
+              self.assertLogs("mcp", level="ERROR")):
+            updater = self.startup()
+            updater.run(self.fail)
+            self.assertIn("未完成", updater.notice)
+            self.startup().run(self.fail)
+            self.assertEqual(lookup.call_count, 3)
+        self.assertEqual((self.installed / "VERSION").read_text().strip(), "0.9.0")
+
+    def test_source_and_opt_out_never_launch_a_check(self):
+        root = self.base / ".agents/skills/lucid-workflow"
+        with (mock.patch.object(threading.Thread, "start") as start,
+              mock.patch.object(Path, "home", return_value=self.base),
+              mock.patch("coordination.startup_update.default_state_directory", return_value=self.base),
+              mock.patch.dict(os.environ, LUCID_WORKFLOW_NO_UPDATE="0")):
+            StartupUpdate(self.base, SCRIPTS.parent).start(self.fail)
+            StartupUpdate(self.base / "custom", root).start(self.fail)
+            with mock.patch.dict(os.environ, LUCID_WORKFLOW_NO_UPDATE="1"):
+                StartupUpdate(self.base, root).start(self.fail)
+            start.assert_not_called()
+            StartupUpdate(self.base, root).start(self.fail)
+            start.assert_called_once()
+
+    def test_only_completed_checks_are_throttled_for_ten_minutes(self):
+        updater = self.startup()
+        with (mock.patch("coordination.startup_update.time.time", return_value=1000) as clock,
+              mock.patch("update_skill.registry_release", return_value=dict(self.release, version="0.9.0")) as lookup):
+            updater._save("checking")
+            updater.run(self.fail)
+            clock.return_value = 1599
+            self.startup().run(self.fail)
+            lookup.assert_called_once()
+            clock.return_value = 1600
+            self.startup().run(self.fail)
+            self.assertEqual(lookup.call_count, 2)
+            self.assertEqual(json.loads(updater.state.read_text())["status"], "current")
+
+    def test_failed_restart_verification_is_not_reported_as_updated(self):
+        updater = self.startup()
+        updater._save("restarting", "1.0.0")
+        with (mock.patch("coordination.startup_update.verified_endpoint",
+                         return_value={"pid": os.getpid(), "service_version": "0.9.0"}),
+              self.assertLogs("mcp", level="ERROR")):
+            updater.run(self.fail)
+        self.assertEqual(json.loads(updater.state.read_text())["status"], "error")
+
+    def test_update_without_loadable_service_does_not_replace_running_installation(self):
+        requirements = self.installed / "scripts/coordination/requirements.txt"
+        requirements.parent.mkdir(parents=True)
+        requirements.write_text("existing dependencies")
+        updater = self.startup()
+        restart = mock.Mock()
+        info = inspect_update(self.installed, self.release)
+        with (mock.patch("update_skill.prepare_update", return_value=(info, self.package())),
+              mock.patch("coordination.install_mcp.ensure_dependencies") as sync,
+              self.assertLogs("mcp", level="ERROR")):
+            updater.run(restart)
+        self.assertEqual(sync.call_count, 2)
+        sync.assert_called_with(updater.state.parent, requirements)
+        restart.assert_not_called()
+        self.assertEqual(json.loads(updater.state.read_text())["status"], "error")
+        self.assertEqual((self.installed / "VERSION").read_text().strip(), "0.9.0")
 
 
 if __name__ == "__main__":

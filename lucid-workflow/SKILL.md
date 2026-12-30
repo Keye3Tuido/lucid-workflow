@@ -22,7 +22,7 @@ description: Use when preparing a Git commit under Lucid Workflow, recovering ta
 
 从解包后的 Skill 目录运行 `python3 scripts/install.py --host auto`，按[宿主路径](references/paths.md)核对实际加载和工具接入。`--host all` 安装全部受支持的宿主，`--use-existing` 复用已有共享安装。Kimi／Kimi Code 直接使用共享实体。需要单独管理链接时，使用 `scripts/install_links.py`。
 
-按常驻规则运行 `python3 scripts/update_skill.py check`。更新后按[路径与文件生命周期](references/paths.md)复核宿主指导。
+默认安装的 MCP 服务启动后在后台检查更新，发现新版会自动安装、重启并验证运行版本。新会话复用已有服务，无需运行更新命令。手动检查可运行 `python3 scripts/update_skill.py check`。详见[服务更新与异常](references/mcp-service.md#更新与异常)。
 
 ## 森林诊断
 

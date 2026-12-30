@@ -208,14 +208,15 @@ def apply_package(package: Path, installed_root: Path, expected_version: str) ->
         shutil.rmtree(temporary, ignore_errors=True)
 
 
-def resolve_update(root: Path, action: str, directory: Path) -> dict[str, Any]:
+def prepare_update(root: Path, action: str, directory: Path) -> tuple[dict[str, Any], Path | None]:
+    """Resolve and validate an update without modifying the installed copy."""
     errors = []
     for source in ("pypi", "npm", "github"):
         try:
             release = registry_release(source)
             status = {**inspect_update(root, release), "source": source}
             if action == "check" or not status["update_available"]:
-                return status
+                return status, None
             artifact = download_package(release["asset_url"], directory)
             package = skill_from_artifact(source, artifact, release.get("digest", ""))
             validate_package(package, release["version"])
@@ -223,8 +224,15 @@ def resolve_update(root: Path, action: str, directory: Path) -> dict[str, Any]:
                 http.client.HTTPException, tarfile.TarError, zipfile.BadZipFile) as exc:
             errors.append(f"{source}: {exc}")
             continue
-        return {**status, **apply_package(package, root, release["version"])}
+        return status, package
     raise ValueError("；".join(errors))
+
+
+def resolve_update(root: Path, action: str, directory: Path) -> dict[str, Any]:
+    status, package = prepare_update(root, action, directory)
+    if package is None:
+        return status
+    return {**status, **apply_package(package, root, status["latest"])}
 
 
 def packaged_main() -> int:

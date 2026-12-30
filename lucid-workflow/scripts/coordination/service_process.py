@@ -16,6 +16,7 @@ from pathlib import Path
 import uvicorn
 
 from .mcp_server import create_server
+from .startup_update import StartupUpdate
 
 
 class InstanceAlreadyRunning(RuntimeError):
@@ -97,7 +98,7 @@ def remove_own_endpoint(path: Path, instance_id: str) -> None:
         path.unlink(missing_ok=True)
 
 
-async def serve(state_directory: Path) -> None:
+async def serve(state_directory: Path) -> bool:
     lock = SingletonLock(state_directory / "service.lock")
     lock.acquire()
     instance_id = uuid.uuid4().hex
@@ -105,13 +106,15 @@ async def serve(state_directory: Path) -> None:
     server_task = None
     handler = None
     previous_logging = []
+    updater = StartupUpdate(state_directory, Path(__file__).resolve().parents[2])
+    restart = False
     try:
         handler = RotatingFileHandler(
             state_directory / "service.log", maxBytes=1024 * 1024, backupCount=3, encoding="utf-8", delay=True,
         )
         handler.setLevel(logging.ERROR)
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-        mcp = create_server(state_directory / "coordination.sqlite")
+        mcp = create_server(state_directory / "coordination.sqlite", update_notice=lambda: updater.notice)
         app = mcp.streamable_http_app(json_response=True, stateless_http=True)
         config = uvicorn.Config(
             app,
@@ -148,8 +151,18 @@ async def serve(state_directory: Path) -> None:
                 "service_version": mcp.version,
             },
         )
+
+        def request_restart() -> None:
+            nonlocal restart
+            if not http_server.should_exit:
+                restart = True
+                http_server.should_exit = True
+
+        loop = asyncio.get_running_loop()
+        updater.start(lambda: loop.call_soon_threadsafe(request_restart))
         await server_task
     finally:
+        updater.close()
         if server_task is not None and not server_task.done():
             server_task.cancel()
             try:
@@ -164,14 +177,27 @@ async def serve(state_directory: Path) -> None:
             handler.close()
         remove_own_endpoint(endpoint_path, instance_id)
         lock.release()
+    return restart
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, type=Path)
     arguments = parser.parse_args()
+    # Health checks for the restarted service must stay on the loopback interface.
+    bypass = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
+    if "127.0.0.1" not in bypass.split(","):
+        os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(filter(None, (bypass, "127.0.0.1")))
     try:
-        asyncio.run(serve(arguments.state_dir.resolve()))
+        state = arguments.state_dir.resolve()
+        if asyncio.run(serve(state)):
+            # The original working directory may now be inside the backup. Python -m
+            # searches it before PYTHONPATH. Always load the newly installed scripts.
+            scripts = Path(__file__).parent.parent
+            os.chdir(scripts.parent.parent)
+            os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(scripts), os.environ.get("PYTHONPATH"))))
+            os.execv(sys.executable, [sys.executable, "-B", "-m", "coordination.service_process",
+                                      "--state-dir", str(state)])
     except InstanceAlreadyRunning:
         print(json.dumps({"ok": False, "error": "instance_already_running"}), file=sys.stderr)
         return 2

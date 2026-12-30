@@ -3,11 +3,14 @@ import io
 import json
 import logging
 import logging.config
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from contextlib import AsyncExitStack, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
@@ -153,6 +156,77 @@ class ServiceSingletonExperiments(unittest.TestCase):
         self.assertEqual(tasks[0]["status"], "done")
         self.assertEqual(tasks[0]["verification"], "三客户端单实例验证通过")
         self.stop_process(replacement)
+
+    def test_installed_service_auto_updates_and_returns_on_new_version(self):
+        home = self.base / "home"
+        root = home / ".agents/skills/lucid-workflow"
+        shutil.copytree(SCRIPTS, root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        (root / "SKILL.md").write_text("test")
+        # Only the release transport is faked, in both the original and replacement interpreters.
+        with (root / "scripts/update_skill.py").open("a") as stream:
+            stream.write("""
+def registry_release(source):
+    with (Path.home().parent / "lookups").open("a") as log:
+        print(source, file=log)
+    import time
+    while not (Path.home().parent / "allow-download").exists():
+        time.sleep(0.05)
+    return dict(version="1.1.0", asset_url="fixture", release_url="fixture")
+def download_package(url, directory):
+    return Path.home().parent / "release.skill"
+def skill_from_artifact(source, artifact, digest):
+    return artifact
+""")
+        (root / "VERSION").write_text("1.1.0")
+        with zipfile.ZipFile(self.base / "release.skill", "w") as bundle:
+            for path in root.rglob("*"):
+                if path.is_file():
+                    bundle.write(path, path.relative_to(root.parent))
+        (root / "VERSION").write_text("1.0.0")
+        local = home / ("AppData/Local" if os.name == "nt" else ".local/state")
+        self.state = local / "agent-workflow/service"
+        self.endpoint_path = self.state / "endpoint.json"
+        env = dict(os.environ, HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(local),
+                   PYTHONPATH=str(root / "scripts"), NO_PROXY="localhost", no_proxy="localhost",
+                   HTTP_PROXY="http://127.0.0.1:1", http_proxy="http://127.0.0.1:1")
+        env.pop("LUCID_WORKFLOW_NO_UPDATE", None)
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-m", "coordination.service_process", "--state-dir", str(self.state)],
+            env=env, cwd=self.base if os.name == "nt" else root / "scripts",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        self.processes.append(process)
+        before = self.wait_ready(process)
+        self.assertEqual(before["service_version"], "1.0.0")
+        # The old service must answer while the release lookup is blocked.
+        asyncio.run(exercise_three_clients(before["url"], self.project))
+        (self.base / "allow-download").touch()
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            state = self.state / "update-state.json"
+            if state.exists() and json.loads(state.read_text())["status"] in ("updated", "error"):
+                break
+            time.sleep(0.05)
+        log = self.state / "service.log"
+        self.assertEqual(json.loads(state.read_text())["status"], "updated",
+                         log.read_text() if log.exists() else "restart timed out")
+        after = json.loads(self.endpoint_path.read_text())
+        self.assertNotEqual(before["instance_id"], after["instance_id"])
+        self.assertEqual(after["service_version"], "1.1.0")
+        self.assertEqual(asyncio.run(read_tasks(after["url"], self.project))[0]["status"], "done")
+
+        async def open_sessions():
+            project = str(self.base.resolve())
+            for session in ("first", "second"):
+                async with Client(after["url"]) as client:
+                    result = await client.call_tool("workflow.bootstrap_readonly", {
+                        "project": project, "project_root": project, "session_id": session,
+                    })
+                    self.assertEqual(tool_data(result)["service_version"], "1.1.0")
+                    self.assertNotIn("update_notice", tool_data(result))
+
+        asyncio.run(open_sessions())
+        self.assertEqual((self.base / "lookups").read_text().splitlines(), ["pypi"])
 
     def test_simultaneous_start_creates_only_one_service(self):
         first = self.start_process()

@@ -135,6 +135,9 @@ class PackageTests(unittest.TestCase):
         self.assertNotIn("/Users/user01", text)
         workflow = (SKILL / "references" / "workflow.md").read_text(encoding="utf-8")
         self.assertIn("references/workflow.md", text)
+        self.assertNotIn("update_skill.py", text)
+        self.assertNotIn("检查更新", text)
+        self.assertNotIn("update_notice", text)
         self.assertIn("每次 Git 提交前", text)
         self.assertIn("扫描 Git 历史", text)
         self.assertIn("历史提交已覆盖成果并通过复核", text)
@@ -171,6 +174,7 @@ class PackageTests(unittest.TestCase):
             "scripts/coordination/core.py",
             "scripts/coordination/mcp_server.py",
             "scripts/coordination/service_process.py",
+            "scripts/coordination/startup_update.py",
             "scripts/coordination/service_control.py",
             "scripts/coordination/install_mcp.py",
             "scripts/coordination/requirements.txt",

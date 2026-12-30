@@ -173,7 +173,11 @@ class ReportResult(TypedDict):
     report: dict[str, Any]
 
 
-class BootstrapView(TypedDict):
+class UpdateNotice(TypedDict, total=False):
+    update_notice: str
+
+
+class BootstrapView(UpdateNotice):
     project: str
     service_version: str
     tasks: list[dict[str, Any]]
@@ -234,6 +238,7 @@ def create_server(
     *,
     lease_seconds: float = LEASE_SECONDS,
     clock: Callable[[], float] = time.monotonic,
+    update_notice: Callable[[], str | None] | None = None,
 ) -> MCPServer:
     coordinator = Coordinator(database, lease_seconds=lease_seconds, clock=clock)
     server = MCPServer(
@@ -1024,7 +1029,9 @@ def create_server(
     def bootstrap_view(project: str, session_id: str, task_after: str, question_after: str) -> BootstrapView:
         questions = list_questions(project, session_id, after=question_after, pending=True)
         tasks = list_tasks(project, after=task_after, active=True)
+        notice = update_notice() if update_notice else None
         return {
+            **({"update_notice": notice} if notice else {}),
             "project": project,
             "service_version": server.version,
             "tasks": tasks["tasks"],

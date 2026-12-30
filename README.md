@@ -96,6 +96,10 @@ python3 lucid-workflow/scripts/coordination/install_mcp.py
 
 ### 更新
 
+默认安装的 MCP 服务启动并可用后，会在后台检查版本。发现新版时，服务会自动校验安装包、试运行新版、备份旧目录并安装，然后自动重启，通过 MCP 核实运行版本。切换时连接可能短暂中断，客户端应重新读取 `endpoint.json`。
+
+新会话连接已有服务不会触发检查，服务运行期间也不定时轮询。10 分钟内重复启动会跳过已完成的检查。可在服务环境中设置 `LUCID_WORKFLOW_NO_UPDATE=1` 关闭自动更新。源码开发、使用自定义状态目录的服务和纯 CLI 模式不自动更新。
+
 `lucid-workflow check` 查询版本，`lucid-workflow update` 更新共享 Skill 并同步默认 MCP 服务。查询按 PyPI、npm、GitHub Release 的顺序采用首个可用来源；该来源的版本等于或低于本地版本时保留本地版本。下载或包校验失败时继续尝试下一来源。通过 Release 安装的用户可直接调用共享目录中的 `scripts/update_skill.py` 执行相同操作。
 
 ### 开始第一个任务

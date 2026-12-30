@@ -172,8 +172,10 @@ class PackageTests(unittest.TestCase):
     def test_default_mcp_service_files_and_mode_isolation(self):
         for relative in (
             "scripts/coordination/core.py",
+            "scripts/coordination/forest_access.py",
             "scripts/coordination/mcp_server.py",
             "scripts/coordination/service_process.py",
+            "scripts/coordination/service_handoff.py",
             "scripts/coordination/startup_update.py",
             "scripts/coordination/service_control.py",
             "scripts/coordination/install_mcp.py",

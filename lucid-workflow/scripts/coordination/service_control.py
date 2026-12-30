@@ -42,7 +42,8 @@ async def verify(endpoint: dict[str, Any]) -> dict[str, Any]:
     from mcp import Client
 
     async with Client(endpoint["url"]) as client:
-        await client.list_tools()
+        if not (await client.list_tools()).tools:
+            raise ValueError("MCP 服务没有可用工具")
         if client.protocol_version != PROTOCOL_VERSION or client.server_info.name != SERVICE_NAME:
             raise ValueError("端点不是预期的 Lucid Workflow 协调服务")
         if endpoint.get("service_version") != client.server_info.version:

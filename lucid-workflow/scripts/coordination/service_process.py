@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import tempfile
+import threading
 import uuid
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -17,6 +18,7 @@ import uvicorn
 
 from .mcp_server import create_server
 from .startup_update import StartupUpdate
+from .service_handoff import ServiceHandoff
 
 
 class InstanceAlreadyRunning(RuntimeError):
@@ -98,26 +100,47 @@ def remove_own_endpoint(path: Path, instance_id: str) -> None:
         path.unlink(missing_ok=True)
 
 
-async def serve(state_directory: Path) -> bool:
+async def serve(state_directory: Path, worker_data: Path | None = None) -> None:
     lock = SingletonLock(state_directory / "service.lock")
     lock.acquire()
     instance_id = uuid.uuid4().hex
     endpoint_path = state_directory / "endpoint.json"
     server_task = None
+    worker_watch = None
     handler = None
     previous_logging = []
     updater = StartupUpdate(state_directory, Path(__file__).resolve().parents[2])
-    restart = False
+    handoff = None
     try:
         handler = RotatingFileHandler(
-            state_directory / "service.log", maxBytes=1024 * 1024, backupCount=3, encoding="utf-8", delay=True,
+            (worker_data or state_directory) / "service.log",
+            maxBytes=1024 * 1024, backupCount=3, encoding="utf-8", delay=True,
         )
         handler.setLevel(logging.ERROR)
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
-        mcp = create_server(state_directory / "coordination.sqlite", update_notice=lambda: updater.notice)
+        mcp = create_server((worker_data or state_directory) / "coordination.sqlite",
+                            update_notice=lambda: updater.notice)
         app = mcp.streamable_http_app(json_response=True, stateless_http=True)
+
+        async def watch_worker():
+            while not handoff.closing:
+                if handoff.worker.process.poll() is not None:
+                    logging.getLogger("mcp").error("已接管的 MCP 进程意外退出，停止对外服务")
+                    http_server.should_exit = True
+                    return
+                await asyncio.sleep(0.5)
+
+        def publish_worker(endpoint: dict) -> None:
+            nonlocal instance_id, worker_watch
+            publish_endpoint(endpoint_path, {**endpoint, "url": public_url, "pid": os.getpid(),
+                                             "worker_pid": endpoint["pid"]})
+            instance_id = endpoint["instance_id"]
+            worker_watch = asyncio.create_task(watch_worker())
+
+        if worker_data is None:
+            handoff = ServiceHandoff(app, publish_worker, lambda: remove_own_endpoint(endpoint_path, instance_id))
         config = uvicorn.Config(
-            app,
+            handoff or app,
             host="127.0.0.1",
             port=0,
             log_level="error",
@@ -141,10 +164,11 @@ async def serve(state_directory: Path) -> bool:
         if not http_server.started:
             raise TimeoutError("service startup timed out")
         socket = http_server.servers[0].sockets[0]
+        public_url = f"http://127.0.0.1:{socket.getsockname()[1]}/mcp"
         publish_endpoint(
             endpoint_path,
             {
-                "url": f"http://127.0.0.1:{socket.getsockname()[1]}/mcp",
+                "url": public_url,
                 "pid": os.getpid(),
                 "instance_id": instance_id,
                 "protocol_version": "2026-07-28",
@@ -152,17 +176,26 @@ async def serve(state_directory: Path) -> bool:
             },
         )
 
-        def request_restart() -> None:
-            nonlocal restart
-            if not http_server.should_exit:
-                restart = True
-                http_server.should_exit = True
-
         loop = asyncio.get_running_loop()
-        updater.start(lambda: loop.call_soon_threadsafe(request_restart))
+        if handoff is not None:
+            def activate(candidate, install):
+                asyncio.run_coroutine_threadsafe(handoff.activate(candidate, install), loop).result()
+
+            updater.start(activate)
+        else:
+            def watch_supervisor():
+                os.read(0, 1)
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(setattr, http_server, "should_exit", True)
+
+            threading.Thread(target=watch_supervisor, daemon=True).start()
         await server_task
     finally:
         updater.close()
+        if worker_watch is not None:
+            worker_watch.cancel()
+        if handoff is not None:
+            await handoff.close()
         if server_task is not None and not server_task.done():
             server_task.cancel()
             try:
@@ -177,12 +210,12 @@ async def serve(state_directory: Path) -> bool:
             handler.close()
         remove_own_endpoint(endpoint_path, instance_id)
         lock.release()
-    return restart
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--worker-data", type=Path, help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     # Health checks for the restarted service must stay on the loopback interface.
     bypass = os.environ.get("no_proxy", os.environ.get("NO_PROXY", ""))
@@ -190,14 +223,7 @@ def main() -> int:
         os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(filter(None, (bypass, "127.0.0.1")))
     try:
         state = arguments.state_dir.resolve()
-        if asyncio.run(serve(state)):
-            # The original working directory may now be inside the backup. Python -m
-            # searches it before PYTHONPATH. Always load the newly installed scripts.
-            scripts = Path(__file__).parent.parent
-            os.chdir(scripts.parent.parent)
-            os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(scripts), os.environ.get("PYTHONPATH"))))
-            os.execv(sys.executable, [sys.executable, "-B", "-m", "coordination.service_process",
-                                      "--state-dir", str(state)])
+        asyncio.run(serve(state, arguments.worker_data))
     except InstanceAlreadyRunning:
         print(json.dumps({"ok": False, "error": "instance_already_running"}), file=sys.stderr)
         return 2

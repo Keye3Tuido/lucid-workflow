@@ -19,7 +19,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 import forest_knowledge
-from check_doc_forest import ConfigError, ForestChecker, MissingForestConfig, check_forest
 from forest_context import find_context
 from state_audit import ReviewJournal
 from state_files import (
@@ -46,6 +45,7 @@ from .core import (
     LeaseLost,
     page_limit,
 )
+from .forest_access import ConfigError, ForestAccess, MissingForestConfig
 
 CACHE_LIMIT = 64 * 1024 * 1024
 CACHE_MAX_IDLE = 30 * 86400
@@ -434,41 +434,7 @@ def create_server(
                     blocked.update(selected.intersection(item["task_ids"]))
         return blocked
 
-    def knowledge_lock(root: Path) -> Path:
-        return state_directory / "knowledge" / hashlib.sha256(str(root).encode()).hexdigest()
-
-    observed_mirrors: set[str] = set()
-    observation_lock = Lock()
-
-    def observe_mirror(root: Path) -> bool:
-        # Read-only requests may remember an existing mirror only in this server process.
-        if not (root / ".doc-forest").is_dir():
-            return False
-        with observation_lock:
-            observed_mirrors.add(knowledge_lock(root).name)
-        return True
-
-    def check_mirror(root: Path, *, remember: bool = False, initialize: bool = False) -> None:
-        """Allow first use, but never replace a previously observed mirror during an outage."""
-        mirror = root / ".doc-forest"
-        marker = knowledge_lock(root).with_suffix(".mirror")
-        if not observe_mirror(root):
-            with observation_lock:
-                if marker.stem in observed_mirrors:
-                    raise ConfigError(f"森林镜像目录不可用: {mirror}")
-            try:
-                marker.stat()
-            except FileNotFoundError:
-                if mirror.is_symlink() or mirror.exists():
-                    raise ConfigError(f"森林镜像目录不可用: {mirror}")
-                if not initialize:
-                    return
-                mirror.mkdir(exist_ok=True)
-            else:
-                raise ConfigError(f"森林镜像目录不可用: {mirror}")
-        if remember and not marker.exists():
-            marker.parent.mkdir(parents=True, exist_ok=True)
-            marker.touch()
+    forest = ForestAccess(state_directory)
 
     def knowledge_check(root: Path, session_id: str, selected: list[str], reasons: dict[str, dict[str, str]],
                         offset: int = 0, *, delivery: ExitStack | None = None,
@@ -479,7 +445,7 @@ def create_server(
         notes: list[str] = []
         # Keep MCP writes out between reading the pending state, catalog and commit.
         guard = delivery if delivery is not None else ExitStack()
-        guard.enter_context(file_lock(knowledge_lock(root)))
+        guard.enter_context(file_lock(forest.lock_path(root)))
         try:
             try:
                 pending = coordinator.pending_knowledge(str(root), session_id, selected)
@@ -505,18 +471,15 @@ def create_server(
                     )
             # Reasons for a task already resolved since the hint are accepted and ignored.
             reasons = {task_id: entries for task_id, entries in reasons.items() if task_id in pending}
-            if pending and ForestChecker.config_missing(root):
+            if pending and forest.review_root(root) is None:
                 # The forest was disabled (configuration removed) after these tasks completed;
                 # residual review state must not block delivery or acceptance.
                 for task_id in pending:
                     resolutions[task_id] = "forest_disabled"
                 hints = {}
             elif pending:
-                config_error = forest_config_error(root)
-                if config_error:
-                    raise ToolError(f"knowledge_invalid: 请用 forest.validate 核查。{config_error}")
                 try:
-                    catalog = forest_knowledge.index(root)
+                    catalog = forest.review_catalog(root)
                 except (ValueError, OSError) as exc:
                     raise ToolError(f"knowledge_invalid: 请用 forest.validate 核查。{exc}") from exc
                 for task_id, entries in pending.items():
@@ -730,7 +693,7 @@ def create_server(
         immediate = agent is not None or session_id is not None
         if immediate and not (agent and agent.strip() and session_id and session_id.strip()):
             raise ToolError("claim_arguments: tasks.add 需要同时提供非空 agent 和 session_id")
-        root = review_root(project) if immediate else None
+        root = forest.review_root(Path(coordinator.project_key(project))) if immediate else None
 
         def create(baseline: str | None) -> str:
             try:
@@ -743,7 +706,7 @@ def create_server(
 
         if root is not None:
             # Hold the knowledge lock so the scan and the claim see the same catalog state.
-            with file_lock(knowledge_lock(root)):
+            with file_lock(forest.lock_path(root)):
                 baseline, warning = claim_baseline(root)
                 task_id = create(baseline)
         else:
@@ -756,40 +719,22 @@ def create_server(
             result["warning"] = warning
         return result
 
-    def review_root(project: str) -> Path | None:
-        root = Path(coordinator.project_key(project))
-        if not root.is_absolute():
-            return None
-        root = root.resolve()
-        return None if ForestChecker.config_missing(root) else root
-
-    def forest_config_error(root: Path) -> str | None:
-        try:
-            ForestChecker(root)
-            check_mirror(root, remember=True)
-        except (ConfigError, OSError) as exc:
-            return str(exc)
-        return None
-
     def claim_baseline(root: Path) -> tuple[str | None, str | None]:
         try:
-            error = forest_config_error(root)
-            if error:
-                raise ValueError(error)
-            return forest_knowledge.review_baseline(root), None
+            return forest.claim_baseline(root), None
         except (OSError, ValueError) as exc:
             # A broken document must not prevent claiming the task that repairs it.
             warning = f"knowledge_invalid: 无法记录初始版本，请用 forest.validate 核查。{exc}"
             return UNKNOWN_KNOWLEDGE_BASELINE, warning
 
     def claim_with_baseline(project: str, agent: str, session_id: str, task_id: str | None = None):
-        root = review_root(project)
+        root = forest.review_root(Path(coordinator.project_key(project)))
         if root is None:
             return coordinator.claim_result(project, agent, session_id, task_id=task_id)
         result = coordinator.claim_result(project, agent, session_id, task_id=task_id, defer_snapshot=True)
         if result is not None:
             return result
-        with file_lock(knowledge_lock(root)):
+        with file_lock(forest.lock_path(root)):
             # Recheck eligibility atomically after the expensive scan, against the same catalog.
             baseline, warning = claim_baseline(root)
             result = coordinator.claim_result(project, agent, session_id, task_id=task_id, knowledge_state=baseline)
@@ -852,19 +797,15 @@ def create_server(
         catalog = None
         forest_disabled = False
         if task:
-            if not Path(root).is_absolute() or ForestChecker.config_missing(Path(root)):
-                # The project disabled its forest after the claim; there is nothing to review.
+            review_root = forest.review_root(Path(root))
+            if review_root is None:
                 forest_disabled = True
             else:
-                config_error = forest_config_error(Path(root))
-                if config_error:
-                    warning = f"knowledge_invalid: 已完成，知识复核延迟到森林恢复后交付时检查。请用 forest.validate 核查。{config_error}"
-                else:
-                    try:
-                        catalog = forest_knowledge.index(Path(root))
-                    except (ValueError, OSError) as exc:
-                        # A broken document must not prevent completing the task that repairs it.
-                        warning = f"knowledge_invalid: 已完成，知识复核延迟到森林恢复后交付时检查。请用 forest.validate 核查。{exc}"
+                try:
+                    catalog = forest.review_catalog(review_root)
+                except (ValueError, OSError) as exc:
+                    # A broken document must not prevent completing the task that repairs it.
+                    warning = f"knowledge_invalid: 已完成，知识复核延迟到森林恢复后交付时检查。请用 forest.validate 核查。{exc}"
         if catalog is not None:
             criteria = task_criteria(task)
             try:
@@ -887,14 +828,7 @@ def create_server(
             except (ValueError, TypeError) as exc:
                 raise ToolError(f"state_invalid: {exc}") from exc
             if changed_paths is None and not before.get("unknown") and "incomplete" in before:
-                # Freeze readable projects now. An offline root would make every file look deleted.
-                try:
-                    # Probe a directory entry: stat(root) alone can succeed without search permission.
-                    (Path(root) / ".doc-forest.yml").lstat()
-                    stamps, partial = forest_knowledge.source_stamps(Path(root), before["paths"])
-                    payload.update(stamps=stamps, partial=partial)
-                except OSError:
-                    payload["partial"] = bool(before["paths"])
+                payload.update(forest.deferred_snapshot(Path(root), before["paths"]))
             state = json.dumps(payload, ensure_ascii=False)
         with lease_errors():
             coordinator.complete(project, agent, task_id, verification, session_id,
@@ -1349,8 +1283,8 @@ def create_server(
                 knowledge_history=knowledge_history(root, session_id, task_id),
             )
             try:
-                check_mirror(root, remember=not no_cache)
-            except (ConfigError, OSError) as exc:
+                forest.check_mirror(root, remember=not no_cache)
+            except OSError as exc:
                 if knowledge_limit:
                     report["knowledge_error"] = str(exc)
             if not no_cache:
@@ -1392,13 +1326,11 @@ def create_server(
                       session_id=session_id, task_id=task_id, details=details)
 
     def knowledge_root(project_root: str, *, writing: bool = False) -> Path:
-        with forest_config_errors():
-            root = ForestChecker(project_path(project_root)).root
         try:
-            check_mirror(root, remember=writing)
-        except (ConfigError, OSError) as exc:
+            with forest_config_errors():
+                return forest.knowledge_root(project_path(project_root), remember=writing)
+        except OSError as exc:
             raise ToolError(f"knowledge_invalid: 请用 forest.validate 核查。{exc}") from exc
-        return root
 
     @server.tool(name="knowledge.read", annotations=READ_ONLY, structured_output=True)
     def read_knowledge(
@@ -1460,12 +1392,12 @@ def create_server(
         def guarded_write():
             with guard:
                 # Recheck after waiting for the knowledge lock and validating the lease.
-                check_mirror(root, remember=True, initialize=True)
+                forest.check_mirror(root, remember=True, initialize=True)
                 yield
 
         try:
             row = forest_knowledge.upsert(
-                root, knowledge_lock(root), kind, title, content, topic=topic, related_paths=related_paths,
+                root, forest.lock_path(root), kind, title, content, topic=topic, related_paths=related_paths,
                 entry_id=entry_id, revision=revision, supersedes=supersedes, keep_reference=keep_reference,
                 write_guard=guarded_write(),
             )
@@ -1484,8 +1416,6 @@ def create_server(
         """Validate the document forest, optionally limited to given paths."""
         with forest_config_errors():
             root = project_path(project_root)
-            report = check_forest(root, paths or [])
-            observe_mirror(root)
-            return {"report": report}
+            return {"report": forest.validate(root, paths)}
 
     return server

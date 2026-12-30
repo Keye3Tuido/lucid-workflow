@@ -96,7 +96,7 @@ python3 lucid-workflow/scripts/coordination/install_mcp.py
 
 ### 更新
 
-默认安装的 MCP 服务启动并可用后，会在后台检查版本。发现新版时，服务会自动校验安装包、试运行新版、备份旧目录并安装，然后自动重启，通过 MCP 核实运行版本。切换时连接可能短暂中断，客户端应重新读取 `endpoint.json`。
+默认安装的 MCP 服务就绪后会在后台检查版本。发现新版时，旧服务继续处理请求，新版在本机独立启动。核实版本、MCP 握手和工具列表后，服务等待在途请求完成，备份并更新共享目录，然后由已验证的新进程接管。访问地址保持不变。新版无法启动或验证失败时，旧服务继续运行。
 
 新会话连接已有服务不会触发检查，服务运行期间也不定时轮询。10 分钟内重复启动会跳过已完成的检查。可在服务环境中设置 `LUCID_WORKFLOW_NO_UPDATE=1` 关闭自动更新。源码开发、使用自定义状态目录的服务和纯 CLI 模式不自动更新。
 
@@ -120,6 +120,7 @@ Lucid Workflow 不能保证模型永远正确，也不能阻止所有网络故�
 
 ## 文档
 
+- [变更日志](CHANGELOG.md)
 - [Skill 操作说明](lucid-workflow/SKILL.md)
 - [MCP 使用与生命周期](lucid-workflow/references/mcp-service.md)
 - [路径与文件生命周期](lucid-workflow/references/paths.md)
@@ -130,7 +131,7 @@ Lucid Workflow 不能保证模型永远正确，也不能阻止所有网络故�
 
 ## 构建发行包
 
-将 `lucid-workflow/VERSION`、`pyproject.toml` 和 `package.json` 的版本保持一致。从包含本次 Skill 变更的 Git 提交生成发行资产，再构建两个携带相同资产的包：
+将 `lucid-workflow/VERSION`、`pyproject.toml` 和 `package.json` 的版本保持一致，在[变更日志](CHANGELOG.md)中把本次发布的条目归入对应版本。从包含本次 Skill 变更的 Git 提交生成发行资产，再构建两个携带相同资产的包：
 
 ```sh
 git archive --format=zip --output=dist/lucid-workflow.skill HEAD lucid-workflow
@@ -147,6 +148,8 @@ python3 -B -m unittest discover -s tests -v
 ```
 
 测试覆盖森林检查、上下文检索、状态并发、依赖与审计、多 Agent 协同、安装链接、更新安全、真实 MCP 调用和单实例生命周期。真实 MCP 测试的依赖安装与复现命令见验证记录；缺少对应依赖时会明确跳过，不计为通过。
+
+[Python 架构测试](tests/test_python_architecture.py) 按服务实际使用的 `lucid-workflow/scripts` 搜索路径检查静态导入。协调服务可以使用通用脚本，通用脚本不能反向导入 `coordination`。测试同时检查循环导入和 MCP 与森林检查器的职责边界。子进程调用由安装和服务集成测试覆盖。
 
 ## License
 

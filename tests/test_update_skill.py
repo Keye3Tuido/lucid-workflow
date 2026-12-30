@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import io
@@ -18,6 +19,7 @@ sys.path.insert(0, str(SCRIPTS))
 
 from update_skill import resolve_update, RELEASE_API, apply_package, fetch_latest_release, inspect_update, main, parse_version
 from coordination.startup_update import StartupUpdate
+from coordination.service_handoff import Candidate
 
 
 class UpdateTests(unittest.TestCase):
@@ -185,29 +187,31 @@ class UpdateTests(unittest.TestCase):
     def startup(self):
         return StartupUpdate(self.base / "state", self.installed)
 
-    def test_startup_installs_and_restarts_once_and_manual_check_bypasses_throttle(self):
+    def test_startup_activates_once_and_manual_check_bypasses_throttle(self):
         requirements = self.installed / "scripts/coordination/requirements.txt"
         requirements.parent.mkdir(parents=True)
         requirements.write_text("")
         package = self.package()
-        restart = mock.Mock()
+
+        def switch(candidate, install):
+            self.assertEqual((self.installed / "VERSION").read_text().strip(), "0.9.0")
+            candidate.active = install()
+
+        activate = mock.Mock(side_effect=switch)
         with (mock.patch("update_skill.registry_release", return_value=self.release) as lookup,
               mock.patch("update_skill.download_package", return_value=package),
               mock.patch("update_skill.skill_from_artifact", return_value=package),
-              mock.patch.object(StartupUpdate, "_preflight"),
-              mock.patch("coordination.startup_update.verified_endpoint",
-                         return_value={"pid": os.getpid(), "service_version": "1.0.0"}) as verify):
+              mock.patch.object(Candidate, "start") as start):
             first = self.startup()
-            first.run(restart)
-            restart.assert_called_once()
+            first.run(activate)
+            activate.assert_called_once()
+            activate.call_args.args[0].close()
             self.assertEqual((self.installed / "VERSION").read_text().strip(), "1.0.0")
-            self.assertEqual(json.loads(first.state.read_text())["status"], "restarting")
-            self.startup().run(restart)
-            self.startup().run(restart)
-            verify.assert_called_once()
             self.assertEqual(json.loads(first.state.read_text())["status"], "updated")
+            self.startup().run(activate)
+            start.assert_called_once_with("1.0.0")
             lookup.assert_called_once()
-            restart.assert_called_once()
+            activate.assert_called_once()
             self.assertFalse(resolve_update(self.installed, "check", self.base)["update_available"])
             self.assertEqual(lookup.call_count, 2)
 
@@ -249,29 +253,33 @@ class UpdateTests(unittest.TestCase):
             self.assertEqual(lookup.call_count, 2)
             self.assertEqual(json.loads(updater.state.read_text())["status"], "current")
 
-    def test_failed_restart_verification_is_not_reported_as_updated(self):
-        updater = self.startup()
-        updater._save("restarting", "1.0.0")
-        with (mock.patch("coordination.startup_update.verified_endpoint",
-                         return_value={"pid": os.getpid(), "service_version": "0.9.0"}),
-              self.assertLogs("mcp", level="ERROR")):
-            updater.run(self.fail)
-        self.assertEqual(json.loads(updater.state.read_text())["status"], "error")
+    def test_wrong_candidate_version_or_pid_rejected_before_handoff(self):
+        candidate = Candidate(self.base)
+        self.addCleanup(candidate.close)
+        (self.base / "endpoint.json").touch()
+        process = mock.Mock(pid=123)
+        process.poll.return_value = None
+        candidate.process = process
+        for pid, version in ((123, "0.9.0"), (456, "1.0.0")):
+            endpoint = {"pid": pid, "service_version": version, "url": "http://127.0.0.1:1/mcp"}
+            with (mock.patch("coordination.service_handoff.load_endpoint", return_value=endpoint),
+                  self.assertRaisesRegex(ValueError, "版本不匹配")):
+                asyncio.run(candidate._probe(self.base, "1.0.0"))
 
     def test_update_without_loadable_service_does_not_replace_running_installation(self):
         requirements = self.installed / "scripts/coordination/requirements.txt"
         requirements.parent.mkdir(parents=True)
         requirements.write_text("existing dependencies")
         updater = self.startup()
-        restart = mock.Mock()
+        activate = mock.Mock()
         info = inspect_update(self.installed, self.release)
         with (mock.patch("update_skill.prepare_update", return_value=(info, self.package())),
               mock.patch("coordination.install_mcp.ensure_dependencies") as sync,
               self.assertLogs("mcp", level="ERROR")):
-            updater.run(restart)
+            updater.run(activate)
         self.assertEqual(sync.call_count, 2)
         sync.assert_called_with(updater.state.parent, requirements)
-        restart.assert_not_called()
+        activate.assert_not_called()
         self.assertEqual(json.loads(updater.state.read_text())["status"], "error")
         self.assertEqual((self.installed / "VERSION").read_text().strip(), "0.9.0")
 

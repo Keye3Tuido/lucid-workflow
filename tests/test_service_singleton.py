@@ -93,7 +93,8 @@ class ServiceSingletonExperiments(unittest.TestCase):
         for process in self.processes:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=10)
+            # Drain and close both pipes before the next test captures stderr.
+            process.communicate(timeout=10)
         self.temporary.cleanup()
 
     def start_process(self):
@@ -158,6 +159,44 @@ class ServiceSingletonExperiments(unittest.TestCase):
         self.stop_process(replacement)
 
     def test_installed_service_auto_updates_and_returns_on_new_version(self):
+        self.exercise_update()
+        if os.name == "posix":
+            self.stop_process(self.processes[-1])
+            self.assertFalse(self.endpoint_path.exists())
+            self.assertFalse(list(self.state.glob("candidate-*")))
+
+    def test_candidate_main_failure_keeps_original_process_and_installation(self):
+        self.exercise_update(fail_start=True)
+
+    def test_handoff_drains_old_requests_before_activating(self):
+        from coordination.service_handoff import ServiceHandoff
+
+        async def scenario():
+            events = []
+            release = asyncio.Event()
+
+            async def old(scope, receive, send):
+                events.append("started")
+                await release.wait()
+                events.append("finished")
+
+            handoff = ServiceHandoff(old, lambda endpoint: events.append("published"), lambda: None)
+            candidate = SimpleNamespace(active=False, endpoint={}, require_running=lambda: None, close=lambda: None)
+            request = asyncio.create_task(handoff({"type": "http"}, None, None))
+            await asyncio.sleep(0)
+            switch = asyncio.create_task(handoff.activate(candidate, lambda: events.append("install") or True))
+            await asyncio.sleep(0)
+            self.assertFalse(handoff.accepting.is_set())
+            self.assertEqual(events, ["started"])
+            release.set()
+            await asyncio.gather(request, switch)
+            self.assertTrue(candidate.active)
+            self.assertEqual(events, ["started", "finished", "install", "published"])
+            await handoff.close()
+
+        asyncio.run(scenario())
+
+    def exercise_update(self, *, fail_start=False):
         home = self.base / "home"
         root = home / ".agents/skills/lucid-workflow"
         shutil.copytree(SCRIPTS, root / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
@@ -178,10 +217,18 @@ def skill_from_artifact(source, artifact, digest):
     return artifact
 """)
         (root / "VERSION").write_text("1.1.0")
+        entry = root / "scripts/coordination/service_process.py"
+        original = entry.read_text()
+        probe = ('    with (Path.home().parent / "started").open("a") as record:\n'
+                 '        print(os.getpid(), file=record)\n')
+        if fail_start:
+            probe += '    raise RuntimeError("candidate main failed")\n'
+        entry.write_text(original.replace("def main() -> int:\n", "def main() -> int:\n" + probe))
         with zipfile.ZipFile(self.base / "release.skill", "w") as bundle:
             for path in root.rglob("*"):
                 if path.is_file():
                     bundle.write(path, path.relative_to(root.parent))
+        entry.write_text(original)
         (root / "VERSION").write_text("1.0.0")
         local = home / ("AppData/Local" if os.name == "nt" else ".local/state")
         self.state = local / "agent-workflow/service"
@@ -200,17 +247,44 @@ def skill_from_artifact(source, artifact, digest):
         self.assertEqual(before["service_version"], "1.0.0")
         # The old service must answer while the release lookup is blocked.
         asyncio.run(exercise_three_clients(before["url"], self.project))
-        (self.base / "allow-download").touch()
-        deadline = time.monotonic() + 20
-        while time.monotonic() < deadline:
-            state = self.state / "update-state.json"
-            if state.exists() and json.loads(state.read_text())["status"] in ("updated", "error"):
-                break
-            time.sleep(0.05)
+        state = self.state / "update-state.json"
+
+        async def keep_session():
+            project = str(self.base.resolve())
+            async with Client(before["url"]) as client:
+                self.assertEqual(client.server_info.version, "1.0.0")
+                (self.base / "allow-download").touch()
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline:
+                    self.assertIsNone(process.poll(), "the installed service exited before handoff")
+                    if state.exists() and json.loads(state.read_text())["status"] in ("updated", "error"):
+                        break
+                    await asyncio.sleep(0.05)
+                result = await client.call_tool("workflow.bootstrap_readonly", {
+                    "project": project, "project_root": project, "session_id": "existing",
+                })
+                self.assertEqual(tool_data(result)["service_version"], "1.0.0" if fail_start else "1.1.0")
+                self.assertEqual("update_notice" in tool_data(result), fail_start)
+
+        asyncio.run(keep_session())
         log = self.state / "service.log"
+        started = (self.base / "started").read_text().splitlines()
+        self.assertEqual(len(started), 1)
+        if fail_start:
+            self.assertEqual(json.loads(state.read_text())["status"], "error")
+            self.assertFalse(list(self.state.glob("candidate-*")))
+            self.assertIn("candidate main failed", log.read_text())
+            self.assertEqual(json.loads(self.endpoint_path.read_text()), before)
+            self.assertEqual((root / "VERSION").read_text(), "1.0.0")
+            self.assertEqual(asyncio.run(read_tasks(before["url"], self.project))[0]["status"], "done")
+            self.assertFalse(list(root.parent.glob(".lucid-workflow.backup-*")))
+            return
         self.assertEqual(json.loads(state.read_text())["status"], "updated",
                          log.read_text() if log.exists() else "restart timed out")
         after = json.loads(self.endpoint_path.read_text())
+        self.assertEqual(after["url"], before["url"])
+        self.assertEqual(after["pid"], before["pid"])
+        self.assertEqual(after["worker_pid"], int(started[0]))
         self.assertNotEqual(before["instance_id"], after["instance_id"])
         self.assertEqual(after["service_version"], "1.1.0")
         self.assertEqual(asyncio.run(read_tasks(after["url"], self.project))[0]["status"], "done")

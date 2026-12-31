@@ -1,5 +1,12 @@
 # Lucid Workflow 变更日志
 
+## [1.9.0](https://github.com/Keye3Tuido/lucid-workflow/releases/tag/v1.9.0) · 2026-12-31
+
+- 安装时自动为检测到的 Codex 和 Claude Code 注册本机连接，保留已有审批设置。需要自动记录开发规格时，可运行 `lucid-workflow install --enable-development` 开启开发工具授权和交付提醒。Codex 还需在 `/hooks` 中核对并信任提醒命令。
+- 按项目和宿主会话隔离任务，修复项目短名恢复失败、会话标识复用和任务尚未完成时缺少交付提醒的问题。
+- 修复中文数值上限及混合任务的业务规格漏记。更新已有规则时提示读取关联规格，核对版本、边界和例外，减少重复新增。交付前重新检查文档森林。
+- 修复隔离启动和 Python 安装包中的模块导入问题。性能基准脚本迁至 `tests/compare_mcp_cli.py`，结果仍写入 `benchmarks/mcp-cli-results.json`。
+
 ## [1.8.0](https://github.com/Keye3Tuido/lucid-workflow/releases/tag/v1.8.0) · 2026-12-30
 
 - 默认安装的 MCP 服务启动后在后台检查更新。候选进程通过实际启动、版本、握手及工具列表验证后，等待在途请求完成，再安装并直接接管原地址。候选启动失败时旧服务继续运行。10 分钟内重复启动会跳过已完成的检查。

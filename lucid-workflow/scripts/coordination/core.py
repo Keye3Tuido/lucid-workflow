@@ -846,11 +846,16 @@ class Coordinator:
             )
 
     def pending_knowledge(self, project: str, session_id: str, task_ids: list[str]) -> dict[str, dict]:
+        return self.pending_reviews(project, session_id, task_ids)[0]
+
+    def pending_reviews(self, project: str, session_id: str, task_ids: list[str]):
+        """Fetch completion evidence from the same rows as the pending checks."""
+        evidence = {}
         with closing(self._connect()) as connection:
             primary = self._project(connection, project)
             ids = ",".join("?" for _ in task_ids)
             rows = connection.execute(
-                f"""SELECT id, knowledge_state FROM tasks WHERE project=?
+                f"""SELECT id, knowledge_state, verification FROM tasks WHERE project=?
                     AND status='done' AND knowledge_state IS NOT NULL
                     AND (session_id=? OR id IN ({ids}))
                     ORDER BY length(id), id""",
@@ -859,9 +864,10 @@ class Coordinator:
             found = {}
             for row in rows:
                 found[row["id"]] = self._parse_knowledge_state(row)
+                evidence[row["id"]] = row["verification"] or ""
             for key in self._legacy_project_keys(connection, primary):
                 legacy = connection.execute(
-                    f"""SELECT T.id, T.knowledge_state FROM tasks AS T WHERE T.project=?
+                    f"""SELECT T.id, T.knowledge_state, T.verification FROM tasks AS T WHERE T.project=?
                         AND T.status='done' AND T.knowledge_state IS NOT NULL
                         AND (T.session_id=? OR T.id IN ({ids}))
                         AND NOT EXISTS (SELECT 1 FROM tasks AS P WHERE P.project=? AND P.id=T.id)
@@ -875,7 +881,8 @@ class Coordinator:
                             "请用 workflow.bind_project 绑定后重试"
                         )
                     found[row["id"]] = self._parse_knowledge_state(row)
-        return found
+                    evidence[row["id"]] = row["verification"] or ""
+        return found, evidence
 
     @staticmethod
     def _parse_knowledge_state(row: sqlite3.Row) -> dict:

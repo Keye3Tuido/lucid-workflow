@@ -59,9 +59,9 @@
 ## 森林与异常
 
 - 已接入森林的 MCP 项目按任务读取相关知识。认领后定位或检索时同时传当前 `session_id` 和 `task_id`，同一任务复用这对参数。长期约束、行为、架构、术语或操作流程变化时核对命中条目，只用 `knowledge.upsert` 保存已确认、可复用的变化。提交号、改动清单和能从源码直接恢复的细节不发起写入。规则见[项目知识](content-guidance.md#项目知识)。保留 `.doc-forest/.doc-forest/`，切勿作为残留镜像清理。
-- 完成任务后若返回 `knowledge_review`，按[项目知识复核](mcp-service.md#项目知识复核)更新条目或在交付时说明无需更新的原因。没有提示时无需专门查询。
+- 完成任务时提供实际改动路径。行为变化时主动记录适用条件、边界和例外，并用 `related_paths` 关联源码。目录说明和任务验收记录不能代替项目知识。若返回 `knowledge_review`，按[项目知识复核](mcp-service.md#项目知识复核)补齐条目。只有确实无需更新时才说明原因，写入受阻应报告缺口。
 
-- 已接入森林的项目在本轮首次写入之前及完成之后各检查一次。配置的 `write_check.excluded_paths` 不重复触发。只读对话按需检查，未接入时直接定位源码。
+- 已接入森林的项目在本轮首次写入之前及完成之后各检查一次。先执行会生成报告或目录的架构检查等工具，再校验森林和提交交付检查。配置的 `write_check.excluded_paths` 不重复触发。只读对话按需检查，未接入时直接定位源码。
 - 结构检查用 `python3 scripts/check_doc_forest.py --root <项目根目录>`。局部检查加 `--path <项目相对路径>`，机器读取可加 `--format json`。退出码 0 为通过，1 为结构问题，2 为配置或运行错误。
 - 已知源码、测试和相关规则时跳过定位。否则把同一改动的文件名、标识和领域词合并到一个 `task`，定位充分就停止。MCP 优先把原需求传给 `forest.locate_readonly`，默认只展开首项。已知文件用 `paths` 指定，优先按 `definitions` 或 `lines` 局部读取。线索不足时先看 `alternative_paths`，需要更多行号再增大 `max_results`。确需持久化缓存才用 `forest.locate`。CLI 用 `python3 scripts/forest_context.py --root <项目根目录> --task <需求> --keyword <关键词> --max-results 10`，可加已知 `--path` 或 `--no-cache`。直接使用完整条目并核对源码，截断时按 ID 补读。先跑 `first_tests` 与新增用例，再按影响范围和验收要求扩测。pytest 先用 `--tb=short`，证据不足再查看具体失败用例的完整堆栈。局部架构用 `python3 scripts/forest_architecture.py --root <项目根目录> --path <模块路径>`。缓存及范围见 [路径说明](paths.md) 和 [YAML 规范](yaml-schemas.md)。
 - 森林、YAML 或复核出错时先集中汇报问题、影响和拟修复范围。依据明确的随即修复并复跑。源目录确已删除时清理残留镜像和父级条目。状态损坏时优先原有入口，只有可信副本或能唯一还原时才手动恢复，仍需锁定和原子写入。只读要求下仅报告，无法核实的数据或授权留给用户决定。

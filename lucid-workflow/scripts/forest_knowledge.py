@@ -1307,10 +1307,65 @@ def validate_baseline(before) -> None:
         raise ValueError("任务知识基线格式无效")
 
 
+# Acceptance criteria often describe the resulting contract without a change verb.
+# Only use these cues in requirements and edit titles, not in test output.
+_BEHAVIOR = re.compile(
+    r"(?:满|超过|达到|不足|低于|高于|至少|至多|上限|下限|额外|[<>≤≥])\s*\d|"
+    r"\d\s*(?:元|分|折|%|％|毫秒|秒|小时|天|字节)|"
+    r"门槛|阈值|默认(?:为|值|启用|关闭)|返回(?!上一页|上一级)|抛出|仅允许|只允许|禁止访问|否则|免费|收费|免邮|另收|仍须|必须支付|"
+    r"\b(?:returns?|raises?|rejects?|defaults? to|at least|at most|minimum|maximum|"
+    r"threshold|otherwise|ship free|free shipping|costs?|must pay)\b|\b(?:above|below|over|under)\s+\d", re.I,
+)
+_SUPPORT_PATH = re.compile(
+    r"(?:^|/)(?:(?:tests?|docs?|__tests__)(?:/|$)|test_[^/]+$)|"
+    r"(?:[._](?:test|spec)\.[^/]+|\.md|\.rst)$", re.I,
+)
+
+
+def _support_file(path: str) -> bool:
+    return bool(_SUPPORT_PATH.search(path) or re.search(r"(?:Test|Spec)s?\.[^./]+$", path))
+
+
+def _contract(acceptance, headline, paths, changed_paths):
+    if changed_paths is not None and not paths:
+        return None
+    sources = sorted(p for p in paths if not _support_file(p))
+    if paths and not sources:
+        return None
+    # Only an explicit spec for this clause already has its own target.
+    # A decision or runbook mentioned alongside it does not cover behavior.
+    clauses = [piece for part in acceptance + headline for piece in _split_coordinated(_mask_urls(part))]
+    behavior = [part for part in clauses if _BEHAVIOR.search(part) and "spec" not in _policy_signals([part])]
+    if not behavior:
+        return None
+    text = " ".join(behavior)
+    return {"terms": [], "target": "", "subject": text[:80], "text": text,
+            "contract_paths": sources, "headline": " ".join(headline)}
+
+
+def _contract_matches(row, check, fold):
+    if not _in_scope(row.get("related_paths", []), check["contract_paths"], fold):
+        return False
+    text = check["text"]
+    numbers = {n.replace(",", "").replace("，", "") for n in NUMBER.findall(text)}
+    if not numbers <= _numbers(row):
+        return False
+    # A file may implement multiple unrelated rules. Compare the actual
+    # requirement to the title and body even for an exact file match.
+    terms = _normal_terms(text) - ENGLISH_FILLER - _STOP_TERMS
+    body = _normal_terms(row["title"] + " " + row["content"])
+    shared = {word for word in terms & body if not word.isdigit()}
+    # Without numeric anchors, two incidental words in a longer description
+    # are too weak. A matching subject remains sufficient for terse rules.
+    minimum = 3 if not numbers and len(terms) > 6 else 2
+    return len(shared) >= minimum or _names_subject(row["title"], check["headline"].casefold())
+
+
 def review_candidates(root: Path, catalog: Index, title: str, baseline: str, changed_paths: list[str] | None,
                       criteria: list[str], verification: str, *, stamps: dict | None = None,
                       partial: bool = False) -> tuple[dict, str]:
-    details = [part for text in [*criteria, verification] for part in _affirmed(text)
+    acceptance = [part for text in criteria for part in _affirmed(text)]
+    details = [part for part in [*acceptance, *_affirmed(verification)]
                if CHANGE.search(_mask_urls(part)) or POLICY_CHANGE.search(_mask_urls(part))
                or ID.search(part.casefold())]
     if isinstance(changed_paths, str):
@@ -1327,10 +1382,12 @@ def review_candidates(root: Path, catalog: Index, title: str, baseline: str, cha
         return {}, ""
     unknown = bool(before.get("unknown") or "incomplete" not in before)
     touched, paths, warning = _changed_links(root, catalog, before, changed_paths, stamps, partial)
-    clauses = ([] if cosmetic else _affirmed(title)) + details
+    headline = [] if cosmetic else _affirmed(title)
+    clauses = headline + details
     signals = _policy_signals(clauses)
     query = " ".join(_mask_urls(clause) for clause in clauses).casefold()
-    edits = bool(CHANGE.search(query) or signals)
+    contract = None if cosmetic else _contract(acceptance, headline, paths, changed_paths)
+    edits = bool(CHANGE.search(query) or signals or contract)
     versions = {key: entry[0] for key, entry in before["entries"].items()}
     if unknown:
         # Claimed while the forest was unreadable: compare against the state at completion.
@@ -1391,6 +1448,13 @@ def review_candidates(root: Path, catalog: Index, title: str, baseline: str, cha
         if key in versions:
             pending[key] = versions[key]
     _track_policies(catalog, signals, paths, versions, pending)
+    if contract:
+        spec = pending.setdefault("spec", {
+            "checks": {}, "paths": sorted(paths),
+            "versions": {k: v for k, v in versions.items() if k.startswith(KINDS["spec"] + "-")},
+        })
+        checks = spec["checks"]
+        checks["spec#behavior" if checks else "spec"] = contract
     if not pending and not warning and len(linked) == 1:
         key = next(iter(linked))
         row = catalog.rows[key]
@@ -1433,6 +1497,10 @@ def _names_subject(title: str, text: str) -> bool:
 
 
 def _satisfying_entries(catalog: Index, kind: str, check: dict, paths) -> set[str]:
+    if "contract_paths" in check:
+        return {key for key, row in catalog.rows.items()
+                if key not in catalog.references and key not in catalog.replaced
+                and row["kind"] == kind and _contract_matches(row, check, catalog.fold)}
     # Filler words in the task text must not become required terms, so also accept
     # an entry whose title names the subject, e.g. 订单配额 for 统一将订单的配额改为 20.
     matches = _matching_entries(catalog, kind, check["terms"], paths)
@@ -1478,6 +1546,11 @@ def valid_pending(entries, allow_empty: bool = False) -> bool:
                            or not all(isinstance(term, str) for term in check["terms"])
                            or not isinstance(check.get("subject"), str) or not isinstance(check.get("target"), str)
                            or ("text" in check and not isinstance(check["text"], str))
+                           or ("contract_paths" in check and (
+                               not isinstance(check["contract_paths"], list)
+                               or not all(isinstance(p, str) for p in check["contract_paths"])
+                               or not isinstance(check.get("text"), str)
+                               or not isinstance(check.get("headline"), str)))
                            for handle, check in value["checks"].items())):
                 return False
         elif isinstance(value, dict):

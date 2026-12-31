@@ -458,6 +458,10 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         root.mkdir()
         self.project = str(root)
         (root / ".doc-forest.yml").write_bytes((SCRIPTS.parent / "assets/doc-forest.yml").read_bytes())
+        (root / ".doc-forest").mkdir()
+        (root / ".doc-forest/info.yml").write_text(
+            'schema_version: "1.0"\npurpose: "订单"\ncontents_summary: "订单业务"\n'
+        )
         (root / "order.py").write_text("before")
         return root
 
@@ -466,6 +470,99 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             "project": self.project, "task_id": task_id, "session_id": "session-a",
             "agent": "A", "verification": "已验证", **extra,
         }))
+
+    @with_clients
+    async def test_behavioral_criteria_require_a_retrievable_spec(self):
+        root = self.review_project()
+        (root / "shipping.py").write_text("before")
+        session = {"project": self.project, "session_id": "session-a"}
+        delivery = {**session, "project_root": self.project, "requirement_results": []}
+        task = self.data(await self.call(0, "tasks.add", {
+            **session, "agent": "A", "title": "调整 shipping_fee 门槛和加急费",
+            "acceptance_criteria": ["普通配送满7900分免费，未满800分。仅关键字 express=False，加急额外1200分，保留原调用和非法金额处理，补齐并运行测试，不提交。"],
+        }))["task_id"]
+        (root / "shipping.py").write_text("after")
+        done = await self.finish_review_task(
+            task, changed_paths=["shipping.py", "test_shipping.py", ".doc-forest/info.yml"],
+            verification="python3 -B -m unittest -v 全部4项通过，覆盖免邮边界、加急叠加、参数及非法金额。",
+        )
+        self.assertEqual(done["knowledge_review"][task]["items"], [{"kind": "spec"}])
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", task)
+        for reason in ("审批未通过，写入未完成", "permission denied", "写入因审批策略被拒绝"):
+            self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+                **delivery, "knowledge_unchanged": {task: {"spec": reason}},
+            }), "knowledge_review_required", task)
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "配送费计算",
+            "content": "普通配送满7900分免费，否则800分。加急始终另收1200分。",
+            "related_paths": ["shipping.py"],
+        }))
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", delivery))["requirements_passed"])
+        found = self.data(await self.call(1, "knowledge.read", {
+            "project_root": self.project, "task": "配送费计算",
+        }))
+        self.assertIn("1200", str(found))
+
+    @with_clients
+    async def test_denied_spec_write_cannot_pass_delivery_or_acceptance(self):
+        root = self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        args = {**session, "project_root": self.project}
+        revision = self.data(await self.call(0, "workflow.bootstrap", args))["revision"]
+        task = self.data(await self.call(0, "tasks.add", {
+            **session, "agent": "A", "title": "更新免邮门槛和加急配送计费",
+            "acceptance_criteria": ["7900 分起免普通配送费，否则 800 分；仅关键字加急另收 1200 分",
+                                    "保留旧调用和金额校验，补齐并运行测试，不提交"],
+        }))["task_id"]
+        (root / "shipping.py").write_text("after")
+        done = await self.finish_review_task(
+            task, changed_paths=["shipping.py", "test_shipping.py", ".doc-forest/info.yml"],
+            verification="4 项全部通过，文档森林有效，架构无阻塞；知识写入受权限限制。",
+        )
+        self.assertIn(task, done["knowledge_review"])
+        delivery = {**args, "revision": revision, "requirement_results": []}
+        for reason in ("写入因审批策略被拒绝，尚未保存规格", "仅调整实现"):
+            blocked = {**delivery, "knowledge_unchanged": {task: {"spec": reason}}}
+            self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+                **blocked, "task_ids": [task], "user_evidence": "测试通过",
+            }), "knowledge_review_required", task)
+            self.assert_tool_error(await self.call(0, "tasks.accept", {
+                **blocked, "task_ids": [task], "evidence": "测试通过",
+            }), "knowledge_review_required", task)
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "knowledge_review_required", task)
+        self.assert_tool_error(await self.call(0, "tasks.accept", {
+            **delivery, "task_ids": [task], "evidence": "测试通过",
+        }), "knowledge_review_required", task)
+        status = self.data(await self.call(0, "workflow.checkpoint", session))
+        self.assertEqual(status["knowledge_review"], done["knowledge_review"])
+        self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": self.project, "kind": "spec", "title": "配送规则",
+            "content": "7900 分起普通免邮，否则 800 分，加急另收 1200 分。",
+            "related_paths": ["shipping.py"],
+        }))
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", delivery))["requirements_passed"])
+
+    @with_clients
+    async def test_delivery_rechecks_tree_after_late_generated_directories(self):
+        root = self.review_project()
+        mirror = root / ".doc-forest"
+        info = (mirror / "info.yml").read_text()
+        args = {"project_root": self.project}
+        self.assertTrue(self.data(await self.call(0, "forest.validate", args))["report"]["valid"])
+        (root / "docs/adr").mkdir(parents=True)
+        (root / "docs/adr/architecture-assessment.md").write_text("assessment")
+        session = {"project": self.project, "session_id": "session-a"}
+        delivery = {**session, **args, "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                               "forest_invalid", "docs/adr")
+        self.assertIsNone(self.data(await self.call(0, "workflow.checkpoint", session))["requirements_passed"])
+        (mirror / "docs/adr").mkdir(parents=True)
+        (mirror / "info.yml").write_text(info + "directories:\n  - name: docs\n")
+        (mirror / "docs/info.yml").write_text(info + "directories:\n  - name: adr\n")
+        (mirror / "docs/adr/info.yml").write_text(info)
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", delivery))["requirements_passed"])
 
     @with_clients
     async def test_add_and_claim_is_atomic_under_contention(self):
@@ -975,6 +1072,8 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
     @with_clients
     async def test_knowledge_review_reason_and_quiet_paths(self):
         root = self.review_project()
+        mirror = root / ".doc-forest"
+        offline = mirror.rename(self.base / "offline")
         session = {"project": self.project, "session_id": "session-a"}
         for title in ("检查架构决策", "修复错别字", "新增架构决策"):
             task = await self.add_task(title)
@@ -986,12 +1085,18 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(done, {"ok": True})
         delivery = {**session, "project_root": self.project, "requirement_results": []}
         reason = "仅整理讨论记录，尚未批准方案"
+        self.assertFalse(mirror.exists())
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **delivery, "knowledge_unchanged": {task: {"adr": reason}},
+        }), "forest_invalid", "missing_directory")
+        self.assertFalse(mirror.exists())
+        offline.rename(mirror)
         self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", {
             **delivery, "knowledge_unchanged": {task: {"adr": reason}},
         }))["requirements_passed"])
         self.assertNotIn("knowledge_review", self.data(await self.call(0, "workflow.checkpoint", session)))
         self.assertIn(reason, str(Coordinator(self.database).events(self.project)))
-        self.assertFalse((root / ".doc-forest").exists())
+        self.assertFalse((root / ".doc-forest/.doc-forest").exists())
 
     @with_clients
     async def test_review_survives_restart_and_gates_cross_session_acceptance(self):
@@ -1921,9 +2026,17 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             first = await self.call(0, "workflow.checkpoint", delivery)
             self.assertTrue(first.is_error)
             self.assertIn("knowledge_scan_partial", str(first))
-            result = self.data(await self.call(0, "workflow.checkpoint", {
-                **delivery, "knowledge_unchanged": {task: {entry["id"]: "仅修改说明"}},
-            }))
+            resolved = {**delivery, "knowledge_unchanged": {task: {entry["id"]: "仅修改说明"}}}
+            self.assert_tool_error(await self.call(0, "workflow.checkpoint", resolved),
+                                   "forest_invalid", "assets")
+            self.assert_tool_error(await self.call(0, "workflow.checkpoint", delivery),
+                                   "knowledge_review_required", entry["id"])
+            mirror = root / ".doc-forest"
+            info = (mirror / "info.yml").read_text()
+            (mirror / "assets").mkdir()
+            (mirror / "assets/info.yml").write_text(info)
+            (mirror / "info.yml").write_text(info + "directories:\n  - name: assets\n")
+            result = self.data(await self.call(0, "workflow.checkpoint", resolved))
         self.assertIn("knowledge_scan_partial", result.get("warning", ""))
 
     @with_clients

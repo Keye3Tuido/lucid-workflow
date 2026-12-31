@@ -81,6 +81,17 @@ def forest_config_errors():
         ) from exc
 
 
+_WRITE_BLOCKED = re.compile(
+    r"(?:知识|文档|写入|保存|knowledge\.upsert|write|save)[^。；;\n]{0,32}"
+    r"(?:失败|受阻|拒绝|权限限制|被阻止|未成功|未完成|禁止|denied|blocked|failed|requires approval)|"
+    r"(?:无法|未能|未获批准|不能|未)(?:写入|保存)|could not (?:write|save)", re.I,
+)
+_DENIED_REASON = re.compile(
+    r"(?:权限|审批|授权).{0,12}(?:拒绝|限制|阻止|未通过|失败|不足)|"
+    r"(?:没有|无|缺少|未获)(?:权限|授权)|permission denied|approval required|not authorized", re.I,
+)
+
+
 def load_workflow_requirements(path: Path) -> dict[str, Any]:
     try:
         return load_valid(path, "requirements")
@@ -448,7 +459,7 @@ def create_server(
         guard.enter_context(file_lock(forest.lock_path(root)))
         try:
             try:
-                pending = coordinator.pending_knowledge(str(root), session_id, selected)
+                pending, evidence = coordinator.pending_reviews(str(root), session_id, selected)
             except CoordinationError as exc:
                 raise ToolError(str(exc)) from exc
             for task_id, entries in reasons.items():
@@ -543,6 +554,13 @@ def create_server(
                     explained = reasons.get(task_id, {})
                     # Keep resolved positions as None so paging offsets survive updates between pages.
                     slots = forest_knowledge.outstanding(catalog, entries, True)
+                    if explained and any(slots) and (
+                        _WRITE_BLOCKED.search(evidence[task_id])
+                        or any(_WRITE_BLOCKED.search(reason) or _DENIED_REASON.search(reason)
+                               for reason in explained.values())
+                    ):
+                        notes.append(f"{task_id} 知识写入受阻，恢复写入后请保存条目并重新复核。")
+                        explained = {}
                     if explained:
                         # Accept reasons for items resolved since the hint, so a full retry stays valid.
                         known = {handle for key, value in entries.items()
@@ -598,6 +616,22 @@ def create_server(
             hint["next_offset"] = pos
         return hint
 
+    def validate_delivery_forest(root: Path) -> None:
+        if forest.review_root(root) is None:
+            return
+        with forest_config_errors():
+            try:
+                report = forest.validate(root)
+            except OSError as exc:
+                raise ToolError(f"forest_invalid: 无法核对目录，请用 forest.validate 复查。{exc}") from exc
+        if not report["valid"]:
+            examples = json.dumps(report["findings"][:5], ensure_ascii=False)
+            raise ToolError(
+                f"forest_invalid: 交付前发现 {report['summary']['error_count']} 项森林错误。"
+                "请在所有生成文件的操作结束后修复目录镜像，用 forest.validate 复查并重试。"
+                f"\n{examples}"
+            )
+
     def delivery_review(
         project: str, session_id: str, project_root: str, revision: str | None,
         results: list[dict[str, Any]], task_ids: list[str] | None, evidence: str, *, cleanup: bool,
@@ -628,6 +662,10 @@ def create_server(
                                 "重试时一并提交所有原因。\n"
                                 + json.dumps(hints, ensure_ascii=False)
                                 + "".join(f"\n{note}" for note in notes))
+            # Other tools may have generated files since the agent's last check.
+            # Validate before recording a passing review or consuming resolutions.
+            if passed:
+                validate_delivery_forest(root)
             if revision is None:
                 _, _, initial = read_requirements(session_id, project_root)
                 if initial["requirements"]:
@@ -773,8 +811,9 @@ def create_server(
         project: str, agent: str, task_id: str, verification: str, session_id: str,
         changed_paths: list[str] | str | None = None,
     ) -> CompletionResult:
-        """Mark done. Optional project-relative changed_paths isolates concurrent edits.
-        Resolve knowledge_review via knowledge.upsert or explain unchanged items at workflow.checkpoint or tasks.accept."""
+        """Mark done. Pass changed_paths including edited source files to scope review.
+        For changed behavior, save the confirmed rules and boundary cases via knowledge.upsert
+        with related_paths. Explain genuinely unchanged items at workflow.checkpoint or tasks.accept."""
         if isinstance(changed_paths, str):
             changed_paths = [changed_paths]
         if changed_paths is not None:

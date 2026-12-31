@@ -100,6 +100,107 @@ class KnowledgeTests(unittest.TestCase):
             self.assertIn("knowledge_scan_partial", check()[1])
             self.assertEqual(check(["other.py"]), ({}, ""))
 
+    def test_behavioral_review_without_explicit_policy_vocabulary(self):
+        baseline = knowledge.review_baseline(self.root)
+        for title, criteria in (
+            ("调整 shipping_fee 门槛和加急费", "功能通过"),
+            ("更新免邮门槛和加急配送计费", "7900 分起免普通配送费，否则 800 分；仅关键字加急另收 1200 分"),
+            ("调整导出", "无权限时返回空列表"),
+            ("Update the checkout", "Orders above 50 qualify for priority processing"),
+        ):
+            with self.subTest(title=title):
+                catalog = knowledge.index(self.root)
+                pending, _ = knowledge.review_candidates(
+                    self.root, catalog, title, baseline, ["order.py"], [criteria], "通过",
+                )
+                self.assertEqual(knowledge.outstanding(catalog, pending), [{"kind": "spec"}])
+        self.add("别的模块", "新规则", "spec", related_paths=["unrelated.py"])
+        self.assertTrue(knowledge.outstanding(knowledge.index(self.root), pending))
+        self.add("Checkout", "Priority processing above 50", "spec", related_paths=["order.py"])
+        self.assertFalse(knowledge.outstanding(knowledge.index(self.root), pending))
+
+    def test_contract_requires_topic_and_current_amounts_even_in_mixed_tasks(self):
+        before = knowledge.review_baseline(self.root)
+        for title in ("调整配送费", "新增架构决策，调整配送费", "更新导出配额，调整配送费"):
+            pending, _ = knowledge.review_candidates(
+                self.root, knowledge.index(self.root), title, before, ["order.py", "account.py"],
+                ["普通配送满7900分免邮，否则800分，加急另收1200分"], "通过",
+            )
+            if title == "调整配送费":
+                self.add("账户注销", "七天后删除", "spec", related_paths=["account.py"])
+                self.add("地址脱敏", "保留尾号", "spec", related_paths=["order.py"])
+                self.add("运费标准", "普通配送满10000分免邮", "spec", related_paths=["order.py"])
+                self.add("导出配额", "每月十次", "spec", related_paths=["order.py"])
+            items = knowledge.outstanding(knowledge.index(self.root), pending)
+            self.assertIn("spec", [i["kind"] for i in items], title)
+        self.add("运费规则", "普通配送满7900分免邮，否则800分，加急另收1200分", "spec",
+                 related_paths=["order.py"])
+        self.assertFalse(knowledge.outstanding(knowledge.index(self.root), pending))
+
+    def test_same_generic_verb_does_not_satisfy_contract(self):
+        pending, _ = knowledge.review_candidates(
+            self.root, knowledge.index(self.root), "调整客服查询", knowledge.review_baseline(self.root),
+            ["order.py"], ["无权限时返回空列表"], "验证通过",
+        )
+        self.add("删除员工", "管理员删除后返回成功", "spec", related_paths=["order.py"])
+        self.assertTrue(knowledge.outstanding(knowledge.index(self.root), pending))
+        self.add("客服查询", "无权限返回空列表", "spec", related_paths=["order.py"])
+        self.assertFalse(knowledge.outstanding(knowledge.index(self.root), pending))
+
+    def test_decision_in_same_clause_cannot_hide_a_fee_exception(self):
+        pending, _ = knowledge.review_candidates(
+            self.root, knowledge.index(self.root), "调整运费", knowledge.review_baseline(self.root),
+            ["order.py"], ["新增架构决策并让免邮订单仍须支付加急费"], "验证通过",
+        )
+        self.assertIn("adr", pending)
+        self.add("普通订单", "普通订单免邮", "spec", related_paths=["order.py"])
+        self.assertIn({"kind": "spec"}, knowledge.outstanding(knowledge.index(self.root), pending))
+        self.add("运费规则", "免邮订单仍须支付加急费", "spec", related_paths=["order.py"])
+        self.assertNotIn({"kind": "spec"}, knowledge.outstanding(knowledge.index(self.root), pending))
+
+    def test_contract_detects_result_only_requirements(self):
+        before = knowledge.review_baseline(self.root)
+        for criteria in ("免邮订单仍须支付加急费，普通订单不变", "普通配送 7900 起免邮，其他 800，加急另收 1200",
+                         "Orders of 79 dollars or more ship free. Express costs 12 dollars extra."):
+            for paths in (None, ["order.py"]):
+                pending, _ = knowledge.review_candidates(
+                    self.root, knowledge.index(self.root), "配送费用计算", before, paths, [criteria], "通过",
+                )
+                self.assertIn("spec", pending)
+
+    def test_behavioral_review_keeps_quiet_work_quiet(self):
+        before = knowledge.review_baseline(self.root)
+        for title, paths, criteria in (
+            ("修改订单", [], "满7900分免费"),
+            ("修改订单", [".doc-forest/info.yml"], "满7900分免费"),
+            ("调整订单", ["order.py"], "连续运行 3 次测试"),
+            ("调整订单", ["order.py"], "是否返回空列表？"),
+            ("修复错别字", ["order.py"], "满7900分免费"),
+            ("补充测试", ["test_order.py"], "未登录时返回空列表"),
+            ("补充测试", ["ShippingTests.swift"], "未登录时返回空列表"),
+            ("补充测试", ["ShippingTest.java"], "满7900分免费"),
+            ("修正同步按钮文案", ["order.py"], "返回上一页查看效果，所有测试通过"),
+        ):
+            with self.subTest(title=title, criteria=criteria):
+                pending, _ = knowledge.review_candidates(
+                    self.root, knowledge.index(self.root), title, before, paths, [criteria], "4 项测试通过",
+                )
+                self.assertFalse(pending)
+
+    def test_contract_without_changed_paths_uses_topic_and_survives_revert(self):
+        baseline = knowledge.review_baseline(self.root)
+        pending, _ = knowledge.review_candidates(
+            self.root, knowledge.index(self.root), "调整订单配送费", baseline, None,
+            ["普通配送满 7900 分免费，加急另收 1200 分"], "4 项测试通过",
+        )
+        self.assertTrue(knowledge.valid_pending(pending))
+        self.add("导出权限", "仅管理员", "spec", related_paths=["order.py"])
+        self.assertTrue(knowledge.outstanding(knowledge.index(self.root), pending))
+        row = self.add("配送费与加急规则", "7900 分免普通运费，加急另收 1200 分", "spec")
+        self.assertFalse(knowledge.outstanding(knowledge.index(self.root), pending))
+        (self.root / row["path"]).unlink()
+        self.assertTrue(knowledge.outstanding(knowledge.index(self.root), pending))
+
     def test_review_weak_path_hint_does_not_require_an_explanation(self):
         row = self.add("发票寄送", "使用业务地址", "spec", related_paths=["order.py"])
         before = knowledge.review_baseline(self.root)

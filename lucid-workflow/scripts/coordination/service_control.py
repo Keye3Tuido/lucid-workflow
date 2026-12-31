@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 SERVICE_NAME = "lucid-workflow-coordination-poc"
 PROTOCOL_VERSION = "2026-07-28"
@@ -23,6 +24,13 @@ def default_state_directory() -> Path:
     if os.name == "nt":
         return Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local"))) / "agent-workflow" / "service"
     return Path.home() / ".local" / "state" / "agent-workflow" / "service"
+
+
+def local_port(url: str) -> int:
+    port = urlsplit(url).port
+    if not port or url != f"http://127.0.0.1:{port}/mcp":
+        raise ValueError("Invalid local Lucid endpoint")
+    return port
 
 
 def load_endpoint(state_directory: Path) -> dict[str, Any]:
@@ -41,6 +49,7 @@ def load_endpoint(state_directory: Path) -> dict[str, Any]:
 async def verify(endpoint: dict[str, Any]) -> dict[str, Any]:
     from mcp import Client
 
+    local_port(endpoint["url"])
     async with Client(endpoint["url"]) as client:
         if not (await client.list_tools()).tools:
             raise ValueError("MCP 服务没有可用工具")
@@ -72,6 +81,7 @@ def launch(state_directory: Path) -> subprocess.Popen:
             stdout=log,
             stderr=log,
             env=environment,
+            cwd=str(SCRIPTS),
             close_fds=True,
             **options,
         )
@@ -130,7 +140,15 @@ def stop(state_directory: Path, timeout: float = 10) -> dict[str, Any]:
     return {"stopped": True, "instance_id": endpoint["instance_id"]}
 
 
+def configure_loopback() -> None:
+    # Some hosts inherit system proxies but drop NO_PROXY.
+    prior = os.environ.get("no_proxy") or os.environ.get("NO_PROXY", "")
+    bypass = dict.fromkeys([*filter(None, prior.split(",")), "127.0.0.1", "localhost"])
+    os.environ["no_proxy"] = os.environ["NO_PROXY"] = ",".join(bypass)
+
+
 def main() -> int:
+    configure_loopback()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("ensure", "status", "stop"))
     parser.add_argument("--state-dir", type=Path, default=default_state_directory())

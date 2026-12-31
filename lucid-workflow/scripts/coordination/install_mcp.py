@@ -70,7 +70,7 @@ def ensure_dependencies(state_directory: Path, requirements: Path) -> None:
         marker.write_text(digest + "\n", encoding="utf-8")
 
 
-def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
+def install(state_directory: Path, host: str = "auto", *, development: bool = False) -> dict[str, Any]:
     state_directory = state_directory.resolve()
     state_directory.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
@@ -81,7 +81,8 @@ def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
     ensure_dependencies(state_directory, SCRIPTS / "coordination" / "requirements.txt")
 
     completed = subprocess.run(
-        [str(python), "-B", str(SCRIPTS / "install.py"), "--host", host, "--use-existing"],
+        [str(python), "-B", str(SCRIPTS / "install.py"), "--host", host, "--use-existing",
+         "--mcp-state", str(state_directory), *(["--enable-development"] if development else [])],
         env=environment,
         capture_output=True,
         text=True,
@@ -99,6 +100,7 @@ def install(state_directory: Path, host: str = "auto") -> dict[str, Any]:
             run_json([str(python), "-B", str(control), "stop", "--state-dir", str(state_directory)], environment)
     started = run_json([str(python), "-B", str(control), "ensure", "--state-dir", str(state_directory)], environment)
     return {
+        "connections": [row for row in json.loads(completed.stdout)["actions"] if "registered" in row],
         "service_version": current_version,
         "action": started["action"],
         "endpoint": started["endpoint"],
@@ -109,9 +111,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--host", default="auto")
     parser.add_argument("--state-dir", type=Path, default=default_state_directory())
+    parser.add_argument("--enable-development", action="store_true", help="授权 Lucid 开发工具和交付提醒")
     arguments = parser.parse_args()
     try:
-        result = install(arguments.state_dir, arguments.host)
+        result = install(arguments.state_dir, arguments.host, development=arguments.enable_development)
         print(json.dumps({"ok": True, **result}, ensure_ascii=False))
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:

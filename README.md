@@ -90,7 +90,9 @@ python3 lucid-workflow/scripts/update_skill.py install
 python3 lucid-workflow/scripts/coordination/install_mcp.py
 ```
 
-这条命令会准备默认 MCP 服务、安装共享 Skill，并复用或启动唯一的后台实例。首次使用时，按宿主支持的方式注册返回的服务地址；已有宿主规则会保留。
+这条命令会准备默认 MCP 服务、安装共享 Skill，并复用或启动唯一的后台实例。检测到 Codex 或 Claude Code 时自动注册本机连接，保留已有审批规则。其他宿主按返回地址手动接入。已有不同连接时查看安装结果中的 `connections` 并人工核对。
+
+需要无人值守记录开发规格时，先核对[授权范围和撤销步骤](lucid-workflow/references/mcp-service.md#开发授权)，再运行 `lucid-workflow install --enable-development`。这会修改检测到的两个宿主的用户级配置。Codex 还需在 `/hooks` 中核对并信任交付提醒。
 
 支持 Codex、Claude Code、Kiro、DeepSeek、Kimi 和 Kimi Code 的 Skill 接入。MCP 的实际使用以宿主对 Streamable HTTP 的支持和真实加载结果为准。
 

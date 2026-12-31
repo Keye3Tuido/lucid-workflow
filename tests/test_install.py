@@ -24,9 +24,12 @@ class OneCommandInstallTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def run_installer(self, *arguments):
+    def run_installer(self, *arguments, **host_environment):
         environment = os.environ.copy()
         environment["HOME"] = str(self.home)
+        environment.pop("CODEX_HOME", None)
+        environment.pop("CLAUDE_CONFIG_DIR", None)
+        environment.update(host_environment)
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), *map(str, arguments)],
             capture_output=True,
@@ -34,6 +37,20 @@ class OneCommandInstallTests(unittest.TestCase):
             check=False,
             env=environment,
         )
+
+    def test_custom_host_dirs_used_for_detection_guidance_and_registration(self):
+        codex, claude = self.home / "codex-alt", self.home / "claude-alt"
+        codex.mkdir()
+        claude.mkdir()
+        result = self.run_installer("--mcp-state", self.home / "state",
+                                    CODEX_HOME=str(codex), CLAUDE_CONFIG_DIR=str(claude))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for folder, guidance, config in [(codex, "AGENTS.md", "config.toml"), (claude, "CLAUDE.md", ".claude.json")]:
+            self.assertTrue((folder / "skills/lucid-workflow").is_symlink())
+            self.assertTrue((folder / guidance).is_file())
+            self.assertIn("lucid-workflow", (folder / config).read_text())
+        for name in (".codex", ".claude", ".claude.json"):
+            self.assertFalse((self.home / name).exists())
 
     def test_merge_guidance_preserves_other_rules_and_replaces_block(self):
         template = ROOT / "lucid-workflow" / "assets" / "AGENTS.template.md"

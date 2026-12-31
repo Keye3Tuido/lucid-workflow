@@ -4,7 +4,7 @@
 
 新项目和明确迁移的项目默认推荐使用 MCP。Lucid Workflow 已包含单实例 MCP 协调服务，提供真实 Streamable HTTP 工具、项目外事务状态、多 Agent 原子认领、租约接管和按会话隔离的问答。既有 CLI 项目保持原状，不自动迁移。
 
-当前实现仍属于预览，不代表真实宿主已经注册、自动启动或获得自动唤醒能力。默认推荐不等于可以跳过宿主接入与验收。
+安装结果的 `connections` 列出各宿主的注册情况。请在新会话检查工具可用性，用户级注册本身不授予开发写入权限。
 
 ## 架构
 
@@ -23,6 +23,16 @@ python3 <解包目录>/lucid-workflow/scripts/coordination/install_mcp.py
 ```
 
 已有健康实例直接复用；Skill 版本变化时先停止旧实例，再启动同版本新实例。依赖安装、服务状态和虚拟环境均在项目外。
+
+## 开发授权
+
+安装器为检测到的 Codex 和 Claude Code 注册本机 stdio 连接。连接使用服务虚拟环境启动，初始化时核实服务或启动实例，后续请求重新读取本机端口。默认保留审批规则，不安装交付提醒。已有不同连接或已禁用连接时保留原配置，返回 `registered: false`，请人工核对。显式授权遇到此类冲突会报错。
+
+需要自动记录时运行 `lucid-workflow install --enable-development`。只配置一个宿主时，在共享安装目录运行 `python3 scripts/coordination/install_mcp.py --host codex --enable-development`，也可将宿主名改为 `claude-code`。该选项对所选宿主的所有项目生效。仅在可信环境启用。
+
+- 放行 Lucid 的 `tasks.add/claim/heartbeat/complete/release`、`requirements.upsert`、`knowledge.upsert` 和 `workflow.checkpoint`。Claude Code 另放行 `workflow.bootstrap_readonly`、`knowledge.read`、`forest.validate`、`forest.locate_readonly`、`tasks.list` 和 `requirements.list_readonly`。文件编辑和命令执行仍受宿主审批约束。工具授权按名称生效，`workflow.checkpoint` 也支持带验收依据的任务验收和清理。只希望逐次批准这些操作时，请保留默认审批规则。
+- Codex 使用 `~/.codex/config.toml` 和 `hooks.json`，请在 `/hooks` 核对并信任命令。Claude Code 使用 `~/.claude.json` 和 `~/.claude/settings.json`。指定 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR` 时，在对应自定义目录检测宿主、安装指导文件并注册连接。配置后重启宿主。已配置文档森林的项目在提交提示时收到只读初始化参数。Claude Code 若未检测到当前项目的只读初始化，会在首次 Edit、Write 或 MultiEdit 前暂缓并提示补登记。初始化后立即恢复，若服务离线，首次暂缓满 60 秒后重试仍由宿主审批。首次编辑成功后触发提醒，结束前至多追加一次复核，直接通过 shell 编辑可能漏报。权限不足时请核对交付缺口。
+- 撤销时仅删除本次增加的 Codex 工具审批表或 Claude Code 的 `mcp__lucid-workflow__` 授权项，以及指向 `codex_guard.py` 的处理器。普通重装保留已有授权。要断开连接可单独移除对应的 `lucid-workflow` 服务条目。
 
 ## 依赖与手动管理
 
@@ -170,7 +180,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 ## 尚未覆盖
 
-当前服务身份为 `lucid-workflow-coordination-poc`，用于可选预览。真实宿主注册、系统服务安装、宿主心跳、Agent 自动创建或唤醒、旧协议与其他 SDK、stdio、远程访问、身份认证、层级路径冲突、语义问题去重、生产迁移和灾难恢复均需另行验证。详细证据见 [mcp-validation.md](mcp-validation.md)。
+当前服务身份为 `lucid-workflow-coordination-poc`，用于可选预览。其他宿主注册、系统服务安装、宿主心跳、Agent 自动创建或唤醒、旧协议与其他 SDK、远程访问、身份认证、层级路径冲突、语义问题去重、生产迁移和灾难恢复均需另行验证。详细证据见 [mcp-validation.md](mcp-validation.md)。
 
 ## 低成本维护
 
@@ -182,10 +192,13 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 Lucid 在 MCP 握手、只读恢复和待复核结果中提示开发步骤。模型未调用工具时，服务看不到编辑。使用本地 Codex 的项目可以另外启用 [Codex 命令钩子](https://developers.openai.com/codex/hooks/)。仅在当前目录或祖先目录有 `.doc-forest.yml` 时生效。
 
-将以下事件合并到 Codex 用户配置的 `hooks.json` 的 `hooks` 对象中，保留已有事件处理器。把示例路径换成已核实的共享安装绝对路径，使用 Python 3.10 或更高版本。在 Codex 的 `/hooks` 中核对并信任相应命令。Lucid 不自动修改宿主权限。
+将以下事件合并到 Codex 用户配置的 `hooks.json` 的 `hooks` 对象中，保留已有事件处理器。把示例路径换成已核实的共享安装绝对路径，使用 Python 3.10 或更高版本。在 Codex 的 `/hooks` 中核对并信任相应命令。手动添加提醒不改变工具审批规则。
 
 ```json
 {
+  "UserPromptSubmit": [{
+    "hooks": [{"type": "command", "command": "python3 -IB /absolute/path/lucid-workflow/scripts/codex_guard.py"}]
+  }],
   "PostToolUse": [{
     "matcher": "^(apply_patch|Edit|Write|mcp__lucid[-_]workflow__workflow[._]checkpoint)$",
     "hooks": [{"type": "command", "command": "python3 -IB /absolute/path/lucid-workflow/scripts/codex_guard.py"}]
@@ -199,4 +212,6 @@ Lucid 在 MCP 握手、只读恢复和待复核结果中提示开发步骤。模
 }
 ```
 
-编辑后提醒会话核对任务和知识。成功的交付复核清除标记，单纯查询不清除。未复核就结束时请求继续一次，写入被拒时应报告缺口。直接通过 shell 写文件不触发这个提醒。它不读取会话历史或修改源码，只在 `~/.local/state/agent-workflow/codex-turns` 以项目和会话轮次的散列值保存空标记。停用时移除上述处理器即可。非交互环境还需由使用者按项目授权 `knowledge.upsert`，提醒不会授予权限。
+`UserPromptSubmit` 只读取工作目录和宿主会话标识来生成初始化参数，不保存提示正文。项目根目录与宿主会话标识共同决定建议的 Lucid 会话标识。同项目同会话跨轮复用，切换项目或新开会话时分开。已有任务继续使用其原有会话，不自动迁移。提醒不代替模型调用工具。
+
+首次编辑后提醒会话核对任务和知识，复核前连续编辑不重复提示。成功的交付复核清除标记，单纯查询不清除。若当前会话还有进行中的任务，即使要求已核对通过也会返回提醒。完成任务后用最新会话版本重新复核。未复核就结束时请求继续一次，写入被拒时应报告缺口。直接通过 shell 写文件不触发这个提醒。它不读取会话历史或修改源码，只在 `~/.local/state/agent-workflow/codex-turns` 以项目和会话轮次的散列值保存空标记。停用时移除上述处理器即可。非交互环境还需由使用者按项目授权 `knowledge.upsert`，提醒不会授予权限。

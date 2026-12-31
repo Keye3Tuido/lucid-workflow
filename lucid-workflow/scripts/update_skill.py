@@ -245,7 +245,11 @@ def main(default_bundle: Path | None = None) -> int:
     parser.add_argument("action", choices=("install", "check", "apply", "update"))
     parser.add_argument("--installed-root", type=Path, default=Path("~/.agents/skills/lucid-workflow"))
     parser.add_argument("--bundle", type=Path, default=default_bundle, help=argparse.SUPPRESS)
+    parser.add_argument("--enable-development", action="store_true",
+                        help="安装时允许 Codex 和 Claude Code 调用 Lucid 开发写入工具并配置交付提醒")
     arguments = parser.parse_args()
+    if arguments.enable_development and arguments.action != "install":
+        parser.error("--enable-development 仅适用于 install")
     try:
         root = Path(os.path.abspath(arguments.installed_root.expanduser()))
         if root.is_symlink():
@@ -263,7 +267,7 @@ def main(default_bundle: Path | None = None) -> int:
                 status = resolve_update(root, arguments.action, Path(directory))
         if arguments.action in ("install", "update"):
             installer = root / "scripts" / "coordination" / "install_mcp.py"
-            subprocess.run([sys.executable, "-B", str(installer)], check=True)
+            subprocess.run([sys.executable, "-B", str(installer), *(["--enable-development"] if arguments.enable_development else [])], check=True)
         print(json.dumps(status, ensure_ascii=False))
         return 0
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError, zipfile.BadZipFile) as exc:

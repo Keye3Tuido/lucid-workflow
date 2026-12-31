@@ -11,6 +11,7 @@ import sys
 import uuid
 from pathlib import Path
 
+from host_setup import host_folder, register
 from install_links import create_link, install_shared, preflight_hosts, validate_skill
 from yaml_common import atomic_write_text
 
@@ -80,12 +81,19 @@ def merge_guidance(template: Path, target: Path) -> str:
     return "guidance-merged" if existed else "guidance-created"
 
 
+def host_paths(name: str) -> tuple[Path, Path]:
+    skills, guidance = HOSTS[name]
+    if name in ("codex", "claude-code"):
+        folder = host_folder(name)
+        return folder / "skills", folder / Path(guidance).name
+    return Path.home() / skills, Path.home() / guidance
+
+
 def selected_hosts(values: list[str]) -> list[str]:
     if "all" in values:
         return list(HOSTS)
     if "auto" in values:
-        home = Path.home()
-        return [name for name, (skills, _) in HOSTS.items() if (home / Path(skills).parent).exists()]
+        return [name for name in HOSTS if host_paths(name)[0].parent.is_dir()]
     return [value for value in values if value in HOSTS]
 
 
@@ -100,12 +108,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("auto", "all", *HOSTS.keys(), "kimi", "kimi-code"),
         help="默认 auto；可重复，all 安装全部支持的宿主",
     )
+    parser.add_argument("--mcp-state", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--enable-development", action="store_true", help="授权 Lucid 开发工具和交付提醒")
     parser.add_argument("--use-existing", action="store_true", help="确认复用已有共享实体")
     return parser
 
 
 def main() -> int:
     arguments = build_parser().parse_args()
+    if arguments.enable_development and not arguments.mcp_state:
+        raise SystemExit("请通过 install_mcp.py --enable-development 配置宿主")
     actions = []
     try:
         source = arguments.source.expanduser().resolve()
@@ -114,7 +126,7 @@ def main() -> int:
         requested = arguments.host or ["auto"]
         hosts = selected_hosts(requested)
         shared_only = [name for name in ("kimi", "kimi-code") if "all" in requested or name in requested]
-        host_dirs = [Path.home() / HOSTS[name][0] for name in hosts]
+        host_dirs = [host_paths(name)[0] for name in hosts]
         validate_skill(source)
         preflight_hosts(host_dirs, target)
         actions.append({"action": install_shared(source, target, arguments.use_existing), "path": str(target)})
@@ -122,11 +134,21 @@ def main() -> int:
             actions.append({"action": "shared-only", "host": name, "path": str(target)})
         template = source / "assets" / "AGENTS.template.md"
         for name in hosts:
-            skills_dir, guidance = HOSTS[name]
-            actions.append({"action": create_link(Path.home() / skills_dir, target), "path": str(Path.home() / skills_dir / "lucid-workflow")})
-            actions.append({"action": merge_guidance(template, Path.home() / guidance), "path": str(Path.home() / guidance)})
+            skills_dir, guidance = host_paths(name)
+            actions.append({"action": create_link(skills_dir, target), "path": str(skills_dir / "lucid-workflow")})
+            actions.append({"action": merge_guidance(template, guidance), "path": str(guidance)})
         actions.append({"action": merge_guidance(template, shared_root / "AGENTS.md"), "path": str(shared_root / "AGENTS.md")})
-    except (ValueError, OSError) as exc:
+        if arguments.mcp_state:
+            for name in dict.fromkeys(hosts):
+                if name in ("codex", "claude-code"):
+                    try:
+                        actions.append(register(name, target, arguments.mcp_state, arguments.enable_development))
+                    except (ValueError, AttributeError, TypeError) as exc:
+                        if arguments.enable_development:
+                            raise
+                        # Keep custom connectors usable across service upgrades.
+                        actions.append({"host": name, "registered": False, "notice": str(exc)})
+    except (ValueError, OSError, AttributeError, TypeError) as exc:
         print(json.dumps({"ok": False, "actions": actions, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
     print(json.dumps({"ok": True, "actions": actions, "hosts": hosts, "shared_only_hosts": shared_only}, ensure_ascii=False))

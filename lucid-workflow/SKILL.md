@@ -1,6 +1,6 @@
 ---
 name: lucid-workflow
-description: Use when preparing a Git commit under Lucid Workflow, recovering task or decision state, maintaining the document forest, or installing and troubleshooting the workflow.
+description: Use before any project code edit, feature or bug fix, even a single-file change. Track the task and record changed behavior in the document forest. Also use when preparing a Git commit under Lucid Workflow, recovering task or decision state, maintaining the document forest, or installing and troubleshooting the workflow.
 ---
 
 # Lucid Workflow

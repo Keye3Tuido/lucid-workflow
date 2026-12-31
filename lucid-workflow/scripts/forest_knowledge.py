@@ -1311,7 +1311,10 @@ def validate_baseline(before) -> None:
 # Acceptance criteria often describe the resulting contract without a change verb.
 # Only use these cues in requirements and edit titles, not in test output.
 _BEHAVIOR = re.compile(
-    r"(?:满|超过|达到|不足|低于|高于|至少|至多|上限|下限|额外|[<>≤≥])\s*\d|"
+    r"(?:最多|最少|至多|至少|超过|不足|达到)\s*(?:展示|显示|保留|允许|输入|输出|截取)?\s*"
+    r"[一二两三四五六七八九十百千万]+\s*(?:个|条|次|位|项|字节|字符|天|秒|分钟|小时)|"
+    r"(?:最多|最少|至多|至少)\s*(?:展示|显示|保留|允许|输入|输出|截取|限制为)?\s*\d|"
+    r"(?:满|超过|达到|不足|低于|高于|上限|下限|额外|[<>≤≥])\s*\d|"
     r"\d\s*(?:元|分|折|%|％|毫秒|秒|小时|天|字节)|"
     r"门槛|阈值|默认(?:为|值|启用|关闭)|返回(?!上一页|上一级)|抛出|仅允许|只允许|禁止访问|否则|免费|收费|免邮|另收|仍须|必须支付|"
     r"\b(?:returns?|raises?|rejects?|defaults? to|at least|at most|minimum|maximum|"

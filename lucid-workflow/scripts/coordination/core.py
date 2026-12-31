@@ -229,6 +229,19 @@ class Coordinator:
         finally:
             connection.close()
 
+    def matches_bootstrap_root(self, project: str, root: Path, *, readonly: bool) -> bool:
+        """Allow a fresh directory basename only as a read hint, never as a binding."""
+        with closing(self._connect()) as connection:
+            key = self._project(connection, project)
+            if key == str(root):
+                return True
+            if not readonly or project != root.name or key != project:
+                return False
+            # Counters survive cleanup of tasks and questions in legacy queues.
+            return connection.execute(
+                "SELECT 1 FROM counters WHERE project = ? LIMIT 1", (project,),
+            ).fetchone() is None
+
     def _legacy_project_keys(self, connection: sqlite3.Connection, project: str) -> list[str]:
         """Bound aliases, raw project keys and legacy paths that belong to the primary key."""
         primary = self._project(connection, project)

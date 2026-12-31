@@ -195,6 +195,65 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         )
 
     @with_clients
+    async def test_development_entry_and_safe_readonly_short_name(self):
+        guidance = self.clients[0].instructions or ""
+        for tool in ("workflow.bootstrap_readonly", "tasks.add", "tasks.complete",
+                     "knowledge.upsert", "workflow.checkpoint"):
+            self.assertIn(tool, guidance)
+        root = self.review_project()
+        args = {"project_root": str(root), "session_id": "before-edit"}
+        for project in ({}, {"project": root.name}):
+            result = self.data(await self.call(0, "workflow.bootstrap_readonly", {**args, **project}))
+            self.assertEqual(result["project"], str(root))
+            self.assertIn("tasks.add", result["next_action"])
+            self.assertIsNone(result["revision"])
+        # A convenience spelling must never bind an alias or hide its old queue.
+        self.project = root.name
+        await self.add_task("legacy task")
+        self.assert_tool_error(await self.call(0, "workflow.bootstrap_readonly", {
+            **args, "project": root.name,
+        }), "project_mismatch", "project_root")
+        self.assertEqual(self.data(await self.call(0, "workflow.bootstrap_readonly", args))["tasks"], [])
+        other = self.base / "other"
+        other.mkdir()
+        self.data(await self.call(0, "workflow.bind_project", {
+            "project_root": str(other), "legacy_aliases": [root.name],
+        }))
+        self.assert_tool_error(await self.call(0, "workflow.bootstrap_readonly", {
+            **args, "project": root.name,
+        }), "project_mismatch", "project_root")
+
+    @with_clients
+    async def test_unicode_preview_limit_requires_spec(self):
+        root = self.review_project()
+        session = {"project": str(root), "session_id": "session-a"}
+        task = self.data(await self.call(0, "tasks.add", {
+            **session, "agent": "A", "title": "调整删除消息确认框",
+            "acceptance_criteria": ["预览最多展示 120 个 Unicode 码点，超出时额外追加一个省略号，空消息沿用原提示。"],
+        }))["task_id"]
+        (root / "ChatPanel.tsx").write_text("preview")
+        result = await self.finish_review_task(task, changed_paths=["ChatPanel.tsx"])
+        self.assertEqual(result["knowledge_review"][task]["items"], [{"kind": "spec"}])
+        self.assertIn("knowledge.upsert", result["next_action"])
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", {
+            **session, "project_root": str(root), "requirement_results": [],
+        }), "knowledge_review_required", task)
+
+    @with_clients
+    async def test_chinese_argument_limit_is_not_cleared_by_status_query(self):
+        self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        task = self.data(await self.call(0, "tasks.add", {
+            **session, "agent": "A", "title": "拒绝脚本多余参数",
+            "acceptance_criteria": ["超过一个位置参数时在创建目录前向 stderr 输出用法并退出 2"],
+        }))["task_id"]
+        done = await self.finish_review_task(task, changed_paths=["generate.sh"])
+        status = self.data(await self.call(0, "workflow.checkpoint", {**session, "task_ids": [task]}))
+        self.assertEqual(status["knowledge_review"], done["knowledge_review"])
+        self.assertIn("knowledge.upsert", status["next_action"])
+        self.assertIsNone(status["requirements_passed"])
+
+    @with_clients
     async def test_every_tool_has_a_description(self):
         # Some API gateways reject the whole request when any tool description is empty.
         tools = (await self.clients[0].list_tools()).tools

@@ -5,10 +5,10 @@
 
 ## 会话与交付
 
-- 默认 MCP 模式。每轮实质工作前，用项目根目录调用 `workflow.bootstrap_readonly`，核对要求、开放问题、待落实决定和任务引用冲突。中断后恢复或收到验收回复时，按 `references/workflow.md` 核对待验收任务。既有 CLI 项目也按该文档恢复。模式不自动迁移或混写。服务失联报告写入缺口，按需只读降级。服务由宿主或系统管理。
+- 默认 MCP 模式。每轮实质工作（含单文件小改）首次编辑前，先调用 `workflow.bootstrap_readonly(project_root=项目绝对路径, session_id=会话标识)`，省略 project，后续 project 一律用返回的绝对路径。参数错误先纠正重试。核对要求、开放问题、待落实决定和任务引用冲突。中断后恢复或收到验收回复时，按 `references/workflow.md` 核对待验收任务。既有 CLI 项目也按该文档恢复。模式不自动迁移或混写。服务失联报告写入缺口，按需只读降级。服务由宿主或系统管理。
 - 行动前登记本轮新增或变更的交付、范围、限制和验收条件，关联对应任务。已有决定先落实再标为已应用。跨会话要求或决定仅按用户明确指示继承。
 - 先查能核实的证据，只问会改变结果或授权的问题。提问前记录问题与原因，集中询问，已有明确决定不重复确认。
-- 开工前登记并认领真实任务，先满足直接依赖。按 `todo → working → done → accepted` 记录验证和验收依据。长操作续租，等待时释放。交付或提交前用实际证据逐条复核要求，MCP 使用取证时的 `revision` 做 `workflow.checkpoint`。明确报告仍未满足的要求。
+- 开工前用 `tasks.add` 同传 agent、session_id 和含边界值的验收条件，登记并认领真实任务，先满足直接依赖。按 `todo → working → done → accepted` 记录验证和验收依据。长操作续租，等待时释放。交付或提交前用实际证据逐条复核要求，MCP 使用取证时的 `revision` 做 `workflow.checkpoint`。明确报告仍未满足的要求。
 
 ## 提交前核对
 
@@ -18,6 +18,6 @@
 
 ## 文档森林与状态写入
 
-- 已接入森林时，本轮首次写入项目前和完成后各校验。按需定位源码和知识，通过 MCP 维护长期项目知识。异常先报，可明确修复的随即修复复查。见 `references/workflow.md`。
+- 已接入森林时，本轮首次写入项目前和完成后各校验。验证后调用 `tasks.complete`，changed_paths 列出实际修改的相对路径。行为或限制变化时用 `knowledge.upsert` 保存规则、数值和例外（kind=spec，related_paths 关联源码）。处理完 knowledge_review 再交付。写入被拒须说明缺口。异常先报，可明确修复的随即修复复查。见 `references/workflow.md`。
 - 写状态走现有入口，锁内校验与原子替换，保留审计。编辑 YAML 前读 `references/yaml-schemas.md`，写 `info.yml` 前读 `references/content-guidance.md`。按 `references/workflow.md` 管理忽略规则。不用 Git Hook，不擅自暂存或提交。
 <!-- lucid-workflow:end -->

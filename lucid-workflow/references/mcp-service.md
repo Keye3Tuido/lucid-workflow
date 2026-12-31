@@ -83,7 +83,9 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 ### 项目标识与现有任务
 
-项目以解析后的绝对根目录为规范标识。任务可记录执行者，项目归属与 Agent 无关。调用 `workflow.bootstrap_readonly` 或 `workflow.bootstrap` 时，`project` 与 `project_root` 使用同一根目录。
+项目以解析后的绝对根目录为规范标识。任务可记录执行者，项目归属与 Agent 无关。只读恢复推荐仅传 `project_root` 和 `session_id`。将响应的 `project` 原样传给任务、问答与交付工具，不要从路径截取目录名。写入式 `workflow.bootstrap` 仍要求传 `project` 和 `project_root`。
+
+为兼容旧调用，只读恢复可以接收与根目录末级同名、没有历史队列且未绑定的短名。该次查询只读取绝对路径对应的项目，不登记别名。若出现 `project_mismatch`，先确认目录和旧队列归属，使用规范路径重试。参数错误不代表服务离线。
 
 如果同一项目过去使用过短名，先核实短名所属项目，再调用 `workflow.bind_project(project_root, legacy_aliases)`。`workflow.bootstrap` 只读取规范根目录或已绑定的别名。绑定事务合并任务、依赖和问答，返回 `relocated_ids`，给旧短名下的记录分配新编号。规范队列原有的编号保留。按旧短名查列表会看到合并后的数据。使用规范根目录与新编号处理已迁移记录。旧版共享问答的回答入口仍支持旧短名和旧编号。旧事件保留原始项目标识。v1.4.2 以原始绝对路径登记的旧队列在绑定前仍按原路径访问，以免混淆重复编号。若旧队列仍有有效认领，则先完成或释放任务再绑定。短名已绑定到其他根目录时，服务拒绝再次绑定。上线迁移前备份状态，并在复制的库上核验编号、任务引用和记录数。
 
@@ -91,7 +93,7 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 
 ### 会话与逐条复核
 
-- 每轮开工前调用 `workflow.bootstrap_readonly(project, session_id, project_root)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
+- 每轮开工前调用 `workflow.bootstrap_readonly(project_root=项目绝对路径, session_id=会话标识)` 获取本会话要求、`revision`、开放问题和已回答待落实的决定。工作结束后使用 `questions.list` 查阅同一会话的历史回答。旧版标为项目共享的问题仍归原会话，其他会话默认看不到。
 - `requirements.upsert` 返回 `result.id` 和锁内生成的 `result.revision`。掌握完整要求时可直接用于复核。发生版本冲突时重新读取并核对变化。收到非空 `task_ids` 且未指定 `scope` 时，会使用 `task` 范围。任务要求未填写失效条件时，默认为所有关联任务均已验收或取消后。更新时会保留已有条件，除非调用方提供替换值。
 - `questions.ask` 保存当前会话的问题、类型、原因、必要背景和关联的会话要求 ID。`kind="decision"` 需要说明不确定性影响什么。`questions.answer` 和 `questions.apply` 校验会话 ID。升级前创建的项目共享问题仍接受旧式回答参数。客户端重新发现工具后，对会话问题传入其所属 `session_id`。先落实决定，再标记 `applied`。
 - 用户明确要求沿用旧记录时，调用 `requirements.inherit(session_id, project_root, source_session_id, source_item_id, user_evidence)`。同一项目的有效要求或已回答问答会在目标会话生成一项要求，附来源会话、原条目编号和用户依据。沿用要求时保留原范围、关联任务与失效条件。复核仍需在目标会话重新做。没有旧编号时，可在原会话查找。迁移过的编号按 `workflow.bind_project` 返回的 `relocated_ids` 查找。
@@ -175,3 +177,26 @@ Windows 使用虚拟环境的 `Scripts/python.exe`，服务状态根目录为 `%
 完整校验随 `forest.validate` 返回最多三条 `stale_links`，仅提示活动知识中缺失的关联路径，不改变结构校验结果。先确认移动或删除，再按 ID 和当前版本更新。纯提交引用和被替代的记录不提示。重复提交相同内容仍校验版本，随后直接返回。
 
 源码和知识均未命中时，可用已有提交引用的标题辅助定位。仅当多个有效词共同指向唯一最佳文件时才补充路径，且不附带提交正文。无须为此新增提交记录。
+
+## Codex 本地交付提醒（可选）
+
+Lucid 在 MCP 握手、只读恢复和待复核结果中提示开发步骤。模型未调用工具时，服务看不到编辑。使用本地 Codex 的项目可以另外启用 [Codex 命令钩子](https://developers.openai.com/codex/hooks/)。仅在当前目录或祖先目录有 `.doc-forest.yml` 时生效。
+
+将以下事件合并到 Codex 用户配置的 `hooks.json` 的 `hooks` 对象中，保留已有事件处理器。把示例路径换成已核实的共享安装绝对路径，使用 Python 3.10 或更高版本。在 Codex 的 `/hooks` 中核对并信任相应命令。Lucid 不自动修改宿主权限。
+
+```json
+{
+  "PostToolUse": [{
+    "matcher": "^(apply_patch|Edit|Write|mcp__lucid[-_]workflow__workflow[._]checkpoint)$",
+    "hooks": [{"type": "command", "command": "python3 -IB /absolute/path/lucid-workflow/scripts/codex_guard.py"}]
+  }],
+  "Stop": [{
+    "hooks": [{"type": "command", "command": "python3 -IB /absolute/path/lucid-workflow/scripts/codex_guard.py"}]
+  }],
+  "Interrupt": [{
+    "hooks": [{"type": "command", "command": "python3 -IB /absolute/path/lucid-workflow/scripts/codex_guard.py"}]
+  }]
+}
+```
+
+编辑后提醒会话核对任务和知识。成功的交付复核清除标记，单纯查询不清除。未复核就结束时请求继续一次，写入被拒时应报告缺口。直接通过 shell 写文件不触发这个提醒。它不读取会话历史或修改源码，只在 `~/.local/state/agent-workflow/codex-turns` 以项目和会话轮次的散列值保存空标记。停用时移除上述处理器即可。非交互环境还需由使用者按项目授权 `knowledge.upsert`，提醒不会授予权限。

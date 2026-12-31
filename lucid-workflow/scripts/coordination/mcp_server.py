@@ -51,7 +51,7 @@ READ_ONLY = ToolAnnotations(read_only_hint=True)
 DEFAULT_TASK_EXPIRATION = "所有关联任务均已验收或取消后"
 REVISION_REQUIRED = (
     "revision_required: 请用 workflow.bootstrap_readonly 取得当前 revision 并核对证据。"
-    "新会话可用 workflow.bootstrap 初始化。"
+    "若 revision 为 null 且无已登记要求，交付时传 requirement_results=[]，省略 task_ids、user_evidence、revision。"
 )
 
 
@@ -108,7 +108,17 @@ class ClaimResult(ReviewWarning):
     reason: str | None
 
 
+REVIEW_ACTION = (
+    "尚未交付。行为变化请现在用 knowledge.upsert 保存规则、边界和例外，"
+    "行为规格用 kind=spec，其他条目按提示类型处理，related_paths 关联源码。已有条目先核对，未变更才说明原因。"
+    "然后用 workflow.checkpoint 提交 project_root、requirement_results 和当前 revision；"
+    "无要求且 revision 为空时传 requirement_results=[]，省略 task_ids、user_evidence 和 revision。"
+    "仅传 task_ids 是查询，不会完成交付。写入被拒须报告未保存。"
+)
+
+
 class KnowledgeReview(ReviewWarning, total=False):
+    next_action: str
     knowledge_review: dict[str, Any]
 
 
@@ -172,6 +182,7 @@ class ReportResult(TypedDict):
 
 
 class UpdateNotice(TypedDict, total=False):
+    next_action: str
     update_notice: str
 
 
@@ -244,6 +255,15 @@ def create_server(
         title="Lucid Workflow Coordination PoC",
         version=(Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip(),
         description="Experimental multi-agent coordination without production integration.",
+        instructions=(
+            "Before editing code, even for small fixes, call workflow.bootstrap_readonly with "
+            "project_root=<absolute workspace path> and session_id. Use the returned project "
+            "for tasks.add with agent, session_id and the exact acceptance rules. "
+            "Retry invalid arguments before editing. After verification call tasks.complete with "
+            "changed_paths. In a configured document forest save changed rules and limits with "
+            "knowledge.upsert (kind=spec, related_paths). Resolve knowledge_review and call "
+            "workflow.checkpoint before reporting completion. Report blocked writes."
+        ),
         log_level="ERROR",
     )
     state_directory = database.parent
@@ -768,6 +788,7 @@ def create_server(
         result: CompletionResult = {"ok": True}
         if review:
             result["knowledge_review"] = {task_id: review}
+            result["next_action"] = REVIEW_ACTION
         if warning:
             result["warning"] = warning
         return result
@@ -886,10 +907,14 @@ def create_server(
         with file_lock(project_binding_lock):
             return {"project": root, "relocated_ids": coordinator.bind_project(root, legacy_aliases)}
 
-    def bootstrap_root(project: str, project_root: str) -> Path:
+    def bootstrap_root(project: str | None, project_root: str, *, readonly: bool = False) -> Path:
         root = project_path(project_root)
-        if coordinator.project_key(project) != str(root):
-            raise ValueError("会话恢复不绑定项目别名。请使用规范根目录，或核实归属后调用 workflow.bind_project")
+        key = str(root) if project is None else project
+        if not coordinator.matches_bootstrap_root(key, root, readonly=readonly):
+            raise ToolError(
+                f"project_mismatch: 请用 project={root} 与相同的 project_root 重试。"
+                "旧队列仅在核实归属后用 workflow.bind_project 迁移。"
+            )
         return root
 
     def bootstrap_view(project: str, session_id: str, task_after: str, question_after: str) -> BootstrapView:
@@ -927,13 +952,21 @@ def create_server(
 
     @server.tool(name="workflow.bootstrap_readonly", annotations=READ_ONLY, structured_output=True)
     def bootstrap_readonly(
-        project: str, session_id: str, project_root: str, task_after: str = "", question_after: str = "",
+        session_id: str, project_root: str, project: str | None = None,
+        task_after: str = "", question_after: str = "",
     ) -> ReadOnlyBootstrapResult:
-        """Read current session state without initializing it. Use this for routine session recovery."""
-        root = bootstrap_root(project, project_root)
+        """First call before editing. Supply absolute project_root and session_id. Omit project.
+        No state is created. Reuse the returned absolute project for tasks.add and all later calls."""
+        root = bootstrap_root(project, project_root, readonly=True)
         requirements = inspect_requirements(session_id, root)
         return {
             **bootstrap_view(str(root), session_id, task_after, question_after),
+            "next_action": (
+                "开发任务请在编辑前用 tasks.add 同传 agent、session_id、返回的 project 和完整验收条件，"
+                "已有认领则复用。验证后 tasks.complete 提交 changed_paths。"
+                + ("本项目配置了文档森林。行为变化请用 knowledge.upsert 保存规格，再做 workflow.checkpoint。"
+                   if forest.review_root(root) is not None else "交付前执行 workflow.checkpoint。")
+            ),
             "requirements": requirements["document"],
             "revision": requirements["revision"],
             "task_reference_conflicts": requirements["task_reference_conflicts"],
@@ -988,6 +1021,8 @@ def create_server(
                     warnings["warning"] = "；".join(notes)
                 if hints:
                     warnings["knowledge_review"] = hints
+        if warnings.get("knowledge_review"):
+            warnings["next_action"] = REVIEW_ACTION
         questions = list_questions(project, session_id, pending=True)
         tasks = list_tasks(project)
         return {
@@ -1108,7 +1143,7 @@ def create_server(
         if not revision.strip():
             raise ToolError(
                 "revision_required: 请用 requirements.list_readonly 获取当前 revision。"
-                "新会话可用 workflow.bootstrap 初始化。"
+                "若 revision 为 null 且无已登记要求，交付时传 requirement_results=[]，省略 task_ids、user_evidence、revision。"
             )
         path, root, document = read_requirements(session_id, project_root)
         _, conflicts = requirement_references(root, document)

@@ -2,7 +2,7 @@
 
 ## 方法
 
-基准脚本为 `compare_mcp_cli.py`，完整数据为 `mcp-cli-results.json`。使用 Python 3.12.16、官方 `mcp==2.3.0`、协议 2026-07-28、PyYAML 6.0.3，以及同一工作区代码。
+基准脚本为 [tests/compare_mcp_cli.py](../tests/compare_mcp_cli.py)，完整数据为 `mcp-cli-results.json`。使用 Python 3.12.16、官方 `mcp==2.3.0`、协议 2026-07-28、PyYAML 6.0.3，以及同一工作区代码。
 
 任务流在每轮使用 60 个任务，每个任务执行新增、认领和完成，共三轮。CLI 每次操作启动一个新 Python 子进程并读写现有 YAML／JSONL；MCP 使用一个真实单实例 Streamable HTTP 服务和持久客户端。每轮交替两边的执行顺序。
 
@@ -51,7 +51,7 @@ mkdir -p tmp
 python3 -m venv tmp/mcp-venv
 tmp/mcp-venv/bin/python -m pip install --disable-pip-version-check \
   -r lucid-workflow/scripts/coordination/requirements.txt
-TMPDIR="$PWD/tmp" tmp/mcp-venv/bin/python -B benchmarks/compare_mcp_cli.py
+TMPDIR="$PWD/tmp" tmp/mcp-venv/bin/python -B tests/compare_mcp_cli.py
 ```
 
 结束后删除临时环境：

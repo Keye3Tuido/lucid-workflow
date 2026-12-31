@@ -15,9 +15,11 @@ from pathlib import Path
 import yaml
 from mcp import Client
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from ._project import ROOT, SCRIPTS
+else:
+    from _project import ROOT, SCRIPTS
+
 from coordination import service_control
 
 ROUNDS = 3
@@ -108,6 +110,7 @@ async def mcp_workflow(client, project, count):
                 "agent": "agent-a",
                 "task_id": f"TASK-{index + 1:03d}",
                 "verification": "测试通过",
+                "session_id": "benchmark",
             },
         )
         if result.is_error:
@@ -277,7 +280,7 @@ def main():
             result = asyncio.run(run_benchmarks(endpoint, base, startup, initial_rss))
         finally:
             service_control.stop(state)
-    target = Path(__file__).with_name("mcp-cli-results.json")
+    target = ROOT / "benchmarks" / "mcp-cli-results.json"
     target.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     summary = {
         "task_workflow_median_seconds": {

@@ -15,7 +15,12 @@ from typing import Any
 if __package__:
     from .service_control import default_state_directory
 else:
-    from service_control import default_state_directory
+    # Isolated Python omits the script directory from the import path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    try:
+        from service_control import default_state_directory
+    finally:
+        sys.path.pop(0)
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = SKILL_ROOT / "scripts"

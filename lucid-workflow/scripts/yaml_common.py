@@ -14,9 +14,11 @@ import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode
 
-
-# Keep the original import path available to existing scripts.
-from workflow_schema import is_timestamp, nonempty_string, normalize_project_path, require_keys
+# Re-export validators for both the wheel and standalone scripts.
+if __package__:
+    from .workflow_schema import is_timestamp, nonempty_string, normalize_project_path, require_keys
+else:
+    from workflow_schema import is_timestamp, nonempty_string, normalize_project_path, require_keys
 
 
 class YamlError(ValueError):

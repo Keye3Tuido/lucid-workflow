@@ -16,9 +16,13 @@ def local_imports(source, package, modules):
                 if alias.name in modules:
                     yield alias.name
         elif isinstance(node, ast.ImportFrom):
-            base = resolve_name("." * node.level + (node.module or ""), package)
+            if node.level == 1 and not package:
+                # The wheel wraps top-level scripts in lucid_workflow_cli.
+                base = node.module or ""
+            else:
+                base = resolve_name("." * node.level + (node.module or ""), package)
             for alias in node.names:
-                child = f"{base}.{alias.name}"
+                child = f"{base}.{alias.name}" if base else alias.name
                 if child in modules:
                     yield child
                 elif base in modules:
@@ -42,6 +46,8 @@ class PythonArchitectureTests(unittest.TestCase):
         source = "import update_skill as updates\nfrom . import core\nfrom .service_control import stop"
         modules = {"coordination.core", "coordination.service_control", "update_skill"}
         self.assertEqual(set(local_imports(source, "coordination", modules)), modules)
+        wheel = "from .workflow_schema import require_keys"
+        self.assertEqual(set(local_imports(wheel, "", {"workflow_schema"})), {"workflow_schema"})
 
     def test_no_reverse_imports_or_cycles(self):
         for name, imports in self.graph.items():

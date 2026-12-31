@@ -1,8 +1,11 @@
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import yaml
@@ -90,6 +93,43 @@ class InstallerTests(unittest.TestCase):
 
 
 class PackageTests(unittest.TestCase):
+    def test_isolated_mcp_installer_help(self):
+        script = SCRIPTS / "coordination" / "install_mcp.py"
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", str(script), "--help"], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_wheel_yaml_common_import(self):
+        try:
+            if int(version("setuptools").split(".")[0]) < 77:
+                self.skipTest("wheel build requires setuptools>=77")
+        except PackageNotFoundError:
+            self.skipTest("wheel build requires setuptools>=77")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("pyproject.toml", "README.md", "LICENSE"):
+                shutil.copy(ROOT / name, root)
+            shutil.copytree(SCRIPTS, root / SCRIPTS.relative_to(ROOT))
+            (root / "dist").mkdir()
+            shutil.copy(ROOT / "dist/lucid-workflow.skill", root / "dist")
+            build = subprocess.run(
+                [sys.executable, "-c", "from setuptools.build_meta import build_wheel; build_wheel('out')"],
+                cwd=root, capture_output=True, text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            with zipfile.ZipFile(next((root / "out").glob("*.whl"))) as wheel:
+                wheel.extractall(root / "installed")
+            result = subprocess.run(
+                [sys.executable, "-I", "-c",
+                 "import sys; sys.path.insert(0, sys.argv[1]); "
+                 "from lucid_workflow_cli import yaml_common; "
+                 "assert yaml_common.normalize_project_path('docs') == 'docs'",
+                 str(root / "installed")],
+                cwd=root, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_skill_frontmatter_and_local_references(self):
         text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
         self.assertTrue(text.startswith("---\n"))

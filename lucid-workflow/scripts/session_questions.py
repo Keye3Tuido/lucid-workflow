@@ -11,14 +11,12 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+import workflow_schema
 from yaml_common import (
     YamlError,
     atomic_write_yaml,
     file_lock,
-    is_timestamp,
     load_yaml,
-    nonempty_string,
-    require_keys,
     utc_now,
 )
 
@@ -62,7 +60,7 @@ def prune_closed(data: Any) -> None:
 
 
 def validate_document(path: Path, data: Any) -> list[str]:
-    errors = require_keys(
+    errors = workflow_schema.require_keys(
         data,
         {"schema_version", "session", "next_question_number", "questions"},
         context="questions",
@@ -72,15 +70,15 @@ def validate_document(path: Path, data: Any) -> list[str]:
     if data.get("schema_version") != "1.0":
         errors.append("schema_version 必须是字符串 '1.0'")
     session = data.get("session")
-    errors.extend(require_keys(session, {"id", "project_root", "created_at", "updated_at"}, context="session"))
+    errors.extend(workflow_schema.require_keys(session, {"id", "project_root", "created_at", "updated_at"}, context="session"))
     if isinstance(session, dict):
-        if not nonempty_string(session.get("id")):
+        if not workflow_schema.nonempty_string(session.get("id")):
             errors.append("session.id 必须是非空字符串")
         root = session.get("project_root")
-        if not nonempty_string(root) or not os.path.isabs(root):
+        if not workflow_schema.nonempty_string(root) or not os.path.isabs(root):
             errors.append("session.project_root 必须是绝对路径")
         for key in ("created_at", "updated_at"):
-            if not is_timestamp(session.get(key)):
+            if not workflow_schema.is_timestamp(session.get(key)):
                 errors.append(f"session.{key} 必须是带时区时间")
     next_number = data.get("next_question_number")
     if isinstance(next_number, bool) or not isinstance(next_number, int) or next_number < 1:
@@ -92,7 +90,7 @@ def validate_document(path: Path, data: Any) -> list[str]:
     ids = []
     for index, question in enumerate(questions):
         context_name = f"questions[{index}]"
-        errors.extend(require_keys(question, REQUIRED, OPTIONAL, context_name))
+        errors.extend(workflow_schema.require_keys(question, REQUIRED, OPTIONAL, context_name))
         if not isinstance(question, dict):
             continue
         question_id = question.get("id")
@@ -101,10 +99,10 @@ def validate_document(path: Path, data: Any) -> list[str]:
         else:
             ids.append(question_id)
         for key in ("question", "reason"):
-            if not nonempty_string(question.get(key)):
+            if not workflow_schema.nonempty_string(question.get(key)):
                 errors.append(f"{context_name}.{key} 必须是非空字符串")
         for key in ("created_at", "updated_at"):
-            if not is_timestamp(question.get(key)):
+            if not workflow_schema.is_timestamp(question.get(key)):
                 errors.append(f"{context_name}.{key} 必须是带时区时间")
         status = question.get("status")
         if not isinstance(status, str) or status not in STATUSES:
@@ -112,7 +110,7 @@ def validate_document(path: Path, data: Any) -> list[str]:
         kind = question_kind(question)
         if kind not in KINDS:
             errors.append(f"{context_name}.kind 无效")
-        if "context" in question and not nonempty_string(question["context"]):
+        if "context" in question and not workflow_schema.nonempty_string(question["context"]):
             errors.append(f"{context_name}.context 必须是非空字符串")
         requirement_ids = question.get("requirement_ids", [])
         if not isinstance(requirement_ids, list) or not all(
@@ -125,15 +123,15 @@ def validate_document(path: Path, data: Any) -> list[str]:
                 if key in question:
                     errors.append(f"{context_name} open 应省略 {key}")
         elif status == "answered":
-            if not nonempty_string(question.get("answer")) or not is_timestamp(question.get("answered_at")):
+            if not workflow_schema.nonempty_string(question.get("answer")) or not workflow_schema.is_timestamp(question.get("answered_at")):
                 errors.append(f"{context_name} answered 必须有 answer 和 answered_at")
             if "cancelled_at" in question:
                 errors.append(f"{context_name} answered 应省略 cancelled_at")
             if "applied_at" in question:
-                if kind != "decision" or not is_timestamp(question["applied_at"]):
+                if kind != "decision" or not workflow_schema.is_timestamp(question["applied_at"]):
                     errors.append(f"{context_name}.applied_at 仅用于 decision 且必须是带时区时间")
         elif status == "cancelled":
-            if not is_timestamp(question.get("cancelled_at")):
+            if not workflow_schema.is_timestamp(question.get("cancelled_at")):
                 errors.append(f"{context_name} cancelled 必须有 cancelled_at")
             for key in ("answer", "answered_at", "applied_at"):
                 if key in question:
@@ -146,7 +144,7 @@ def validate_document(path: Path, data: Any) -> list[str]:
             errors.append("next_question_number 必须大于所有已用编号")
     if isinstance(session, dict):
         root_value = session.get("project_root")
-        if nonempty_string(root_value) and os.path.isabs(root_value):
+        if workflow_schema.nonempty_string(root_value) and os.path.isabs(root_value):
             root = Path(root_value).resolve()
             resolved_file = path.resolve()
             if resolved_file == root or root in resolved_file.parents:

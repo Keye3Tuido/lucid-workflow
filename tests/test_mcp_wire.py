@@ -4,7 +4,6 @@ import hashlib
 import json
 import logging
 import sqlite3
-import sys
 import tempfile
 import unittest
 from argparse import Namespace
@@ -13,9 +12,10 @@ from functools import wraps
 from pathlib import Path
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from ._project import SCRIPTS
+else:
+    from _project import SCRIPTS
 
 try:
     import uvicorn
@@ -2610,7 +2610,7 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
         }))["report"]
         self.assertEqual(detail["content"], "重复回调只发一次奖励")
         self.assertEqual(detail["revision"], record["revision"])
-        with patch("coordination.mcp_server.find_context", side_effect=AssertionError("scanned source")):
+        with patch("coordination.forest_access.find_context", side_effect=AssertionError("scanned source")):
             search = self.data(await self.call(1, "knowledge.read", {
                 **project_args, "task": "恢复购买",
             }))["report"]

@@ -7,11 +7,12 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "lucid-workflow"
-SCRIPTS = SKILL / "scripts"
+if __package__:
+    from ._project import ROOT, SKILL, SCRIPTS
+else:
+    from _project import ROOT, SKILL, SCRIPTS
+
 INSTALLER = SCRIPTS / "install_links.py"
-sys.path.insert(0, str(SCRIPTS))
 
 from check_doc_forest import validate_config
 from session_questions import validate_document as validate_questions_document
@@ -173,6 +174,8 @@ class PackageTests(unittest.TestCase):
         for relative in (
             "scripts/coordination/core.py",
             "scripts/coordination/forest_access.py",
+            "scripts/knowledge_review.py",
+            "scripts/workflow_schema/__init__.py",
             "scripts/coordination/mcp_server.py",
             "scripts/coordination/service_process.py",
             "scripts/coordination/service_handoff.py",

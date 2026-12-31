@@ -7,9 +7,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from ._project import SCRIPTS
+else:
+    from _project import SCRIPTS
 
 from check_doc_forest import ConfigError, check_forest
 from yaml_common import dump_yaml

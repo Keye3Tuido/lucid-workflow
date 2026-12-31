@@ -52,7 +52,13 @@ class PythonArchitectureTests(unittest.TestCase):
 
     def test_server_uses_forest_access_instead_of_the_structural_checker(self):
         server = self.graph["coordination.mcp_server"]
-        self.assertNotIn("check_doc_forest", server)
+        self.assertFalse(server & {"check_doc_forest", "forest_knowledge", "forest_context", "knowledge_review"})
         self.assertIn("coordination.forest_access", server)
         self.assertIn("check_doc_forest", self.graph["coordination.forest_access"])
+        self.assertIn("knowledge_review", self.graph["coordination.forest_access"])
         self.assertNotIn("coordination.mcp_server", self.graph["coordination.forest_access"])
+
+    def test_schema_is_independent_of_storage_and_transport(self):
+        self.assertEqual(self.graph["workflow_schema"], set())
+        for module in ("module_model", "forest_knowledge", "state_files", "session_questions"):
+            self.assertIn("workflow_schema", self.graph[module])

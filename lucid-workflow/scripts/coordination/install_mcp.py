@@ -12,10 +12,13 @@ import venv
 from pathlib import Path
 from typing import Any
 
+if __package__:
+    from .service_control import default_state_directory
+else:
+    from service_control import default_state_directory
+
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = SKILL_ROOT / "scripts"
-sys.path.insert(0, str(SCRIPTS))
-from coordination.service_control import default_state_directory
 
 
 def run_json(arguments: list[str], environment: dict[str, str]) -> dict[str, Any]:

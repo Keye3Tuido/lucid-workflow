@@ -7,10 +7,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
+if __package__:
+    from ._project import SCRIPTS
+else:
+    from _project import SCRIPTS
+
 SCRIPT = SCRIPTS / "state_files.py"
-sys.path.insert(0, str(SCRIPTS))
 
 from yaml_common import load_yaml
 

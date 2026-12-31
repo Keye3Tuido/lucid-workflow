@@ -1,12 +1,13 @@
 """Forest checks and mirror availability without an MCP server or task database."""
 
-import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPTS = Path(__file__).resolve().parents[1] / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from ._project import SCRIPTS
+else:
+    from _project import SCRIPTS
 
 from check_doc_forest import check_forest
 from coordination.forest_access import ConfigError, ForestAccess, MissingForestConfig
@@ -24,6 +25,16 @@ class ForestAccessTests(unittest.TestCase):
         self.mirror = self.root / ".doc-forest"
         self.state = base / "state"
         self.access = ForestAccess(self.state)
+
+    def test_offline_review_is_materialized_once_without_a_server(self):
+        baseline = self.access.claim_baseline(self.root)
+        saved = self.access.defer_review(self.root, "调整配送费用", baseline, ["order.py"],
+                                         ["满 7900 分免邮"], "通过")
+        review = self.access.open_review(self.root)
+        slots, _, frozen, notes = review.resolve("TASK-001", saved, "通过", {})
+        self.assertEqual(slots, [{"kind": "spec"}])
+        self.assertNotIn("materialized", saved)
+        self.assertEqual(review.resolve("TASK-001", frozen, "通过", {}), (slots, {}, None, notes))
 
     def test_missing_invalid_and_offline_are_distinct(self):
         self.config.write_text("invalid")

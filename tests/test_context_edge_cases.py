@@ -1,13 +1,13 @@
 import os
-import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from . import _project
+else:
+    import _project
 
 from check_doc_forest import check_forest
 from forest_context import find_context

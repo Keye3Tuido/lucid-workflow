@@ -16,9 +16,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from ._project import SCRIPTS
+else:
+    from _project import SCRIPTS
 
 try:
     from mcp import Client

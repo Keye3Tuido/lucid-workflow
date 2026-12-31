@@ -13,9 +13,10 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
-sys.path.insert(0, str(SCRIPTS))
+if __package__:
+    from ._project import SCRIPTS
+else:
+    from _project import SCRIPTS
 
 from update_skill import resolve_update, RELEASE_API, apply_package, fetch_latest_release, inspect_update, main, parse_version
 from coordination.startup_update import StartupUpdate

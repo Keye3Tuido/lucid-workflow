@@ -9,7 +9,8 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from check_doc_forest import ConfigError, ForestChecker, normalize_project_path
+import workflow_schema
+from check_doc_forest import ConfigError, ForestChecker
 from module_model import module_dependencies
 
 
@@ -51,7 +52,7 @@ def build_architecture(
     cache_path: Path | None = None,
 ) -> dict[str, Any]:
     checker = prepare(root, use_cache=use_cache, cache_path=cache_path)
-    normalized = normalize_project_path(module_path, allow_root=True)
+    normalized = workflow_schema.normalize_project_path(module_path, allow_root=True)
     source = checker.source_path(normalized)
     if not source.exists():
         raise ConfigError(f"模块路径不存在: {normalized}")

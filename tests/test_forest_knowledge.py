@@ -1,6 +1,5 @@
 import json
 import os
-import sys
 import tempfile
 import time
 import unittest
@@ -8,7 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lucid-workflow/scripts"))
+if __package__:
+    from . import _project
+else:
+    import _project
 
 import forest_knowledge as knowledge
 from check_doc_forest import check_forest

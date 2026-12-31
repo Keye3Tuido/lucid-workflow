@@ -10,8 +10,9 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import workflow_schema
 import forest_knowledge
-from yaml_common import YamlError, load_yaml, nonempty_string, normalize_project_path, require_keys
+from yaml_common import YamlError, load_yaml
 from module_model import validate_module_fields
 
 
@@ -38,14 +39,14 @@ def posix_relative(path: Path, root: Path) -> str:
 
 
 def validate_config(data: Any) -> dict[str, Any]:
-    errors = require_keys(data, {"schema_version", "write_check", "forest"}, context="配置")
+    errors = workflow_schema.require_keys(data, {"schema_version", "write_check", "forest"}, context="配置")
     if errors:
         raise ConfigError("; ".join(errors))
     if data.get("schema_version") != "1.0":
         errors.append("schema_version 必须是字符串 '1.0'")
-    errors.extend(require_keys(data.get("write_check"), {"excluded_paths"}, context="write_check"))
+    errors.extend(workflow_schema.require_keys(data.get("write_check"), {"excluded_paths"}, context="write_check"))
     errors.extend(
-        require_keys(data.get("forest"), {"allowlist", "excluded_paths"}, context="forest")
+        workflow_schema.require_keys(data.get("forest"), {"allowlist", "excluded_paths"}, context="forest")
     )
     for section, key in (
         ("write_check", "excluded_paths"),
@@ -60,7 +61,7 @@ def validate_config(data: Any) -> dict[str, Any]:
         seen = set()
         for value in values:
             try:
-                normalized = normalize_project_path(value)
+                normalized = workflow_schema.normalize_project_path(value)
                 if normalized in seen:
                     errors.append(f"{section}.{key} 含重复路径 {normalized!r}")
                 seen.add(normalized)
@@ -69,13 +70,13 @@ def validate_config(data: Any) -> dict[str, Any]:
     if errors:
         raise ConfigError("; ".join(errors))
     data["write_check"]["excluded_paths"] = [
-        normalize_project_path(value) for value in data["write_check"]["excluded_paths"]
+        workflow_schema.normalize_project_path(value) for value in data["write_check"]["excluded_paths"]
     ]
     data["forest"]["allowlist"] = [
-        normalize_project_path(value) for value in data["forest"]["allowlist"]
+        workflow_schema.normalize_project_path(value) for value in data["forest"]["allowlist"]
     ]
     data["forest"]["excluded_paths"] = [
-        normalize_project_path(value) for value in data["forest"]["excluded_paths"]
+        workflow_schema.normalize_project_path(value) for value in data["forest"]["excluded_paths"]
     ]
     return data
 
@@ -227,7 +228,7 @@ class ForestChecker:
             return
         for requested in self.requested_paths:
             try:
-                normalized = normalize_project_path(requested, allow_root=True)
+                normalized = workflow_schema.normalize_project_path(requested, allow_root=True)
             except ValueError as exc:
                 raise ConfigError(str(exc)) from exc
             absolute = self.source_path(normalized)
@@ -255,7 +256,7 @@ class ForestChecker:
             self.add("missing_info", display_path, "缺少 info.yml")
             return
         data = self.info_cache.get(relative)
-        errors = require_keys(
+        errors = workflow_schema.require_keys(
             data,
             {"schema_version", "purpose", "contents_summary"},
             {"files", "directories", "boundary", "entry", "depends_on"},
@@ -268,7 +269,7 @@ class ForestChecker:
         if data.get("schema_version") != "1.0":
             errors.append("schema_version 必须是字符串 '1.0'")
         for key in ("purpose", "contents_summary"):
-            if not nonempty_string(data.get(key)):
+            if not workflow_schema.nonempty_string(data.get(key)):
                 errors.append(f"{key} 必须是非空字符串")
         validate_module_fields(data, relative, self.root, errors, "info.yml")
         files = data.get("files", [])
@@ -297,7 +298,7 @@ class ForestChecker:
         relative = posix_relative(source, self.root)
         for index, entry in enumerate(entries):
             errors.extend(
-                require_keys(
+                workflow_schema.require_keys(
                     entry,
                     {"name", "purpose"},
                     {"details", "boundary", "entry", "depends_on", "core"},
@@ -311,7 +312,7 @@ class ForestChecker:
                 errors.append(f"files[{index}].name 无效: {name!r}")
                 continue
             names.append(name)
-            if not nonempty_string(entry.get("purpose")):
+            if not workflow_schema.nonempty_string(entry.get("purpose")):
                 errors.append(f"files[{index}].purpose 必须是非空字符串")
             if "details" in entry and not isinstance(entry["details"], str):
                 errors.append(f"files[{index}].details 必须是字符串")
@@ -328,7 +329,7 @@ class ForestChecker:
         names: list[str] = []
         for index, entry in enumerate(entries):
             errors.extend(
-                require_keys(entry, {"name"}, {"recurse"}, f"directories[{index}]")
+                workflow_schema.require_keys(entry, {"name"}, {"recurse"}, f"directories[{index}]")
             )
             if not isinstance(entry, dict):
                 continue
@@ -347,7 +348,7 @@ class ForestChecker:
     @staticmethod
     def valid_name(name: Any) -> bool:
         return (
-            nonempty_string(name)
+            workflow_schema.nonempty_string(name)
             and name not in (".", "..")
             and "/" not in name
             and "\\" not in name

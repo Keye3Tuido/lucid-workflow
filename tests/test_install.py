@@ -6,10 +6,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "lucid-workflow" / "scripts"
+if __package__:
+    from ._project import ROOT, SCRIPTS
+else:
+    from _project import ROOT, SCRIPTS
+
 SCRIPT = SCRIPTS / "install.py"
-sys.path.insert(0, str(SCRIPTS))
 
 from install import END, START, merge_guidance
 

@@ -18,8 +18,6 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
-import forest_knowledge
-from forest_context import find_context
 from state_audit import ReviewJournal
 from state_files import (
     RevisionMismatch,
@@ -79,17 +77,6 @@ def forest_config_errors():
         raise ToolError(
             "forest_config_invalid: 无法加载森林配置或检查范围。请核对 .doc-forest.yml 和传入的路径或结果上限。"
         ) from exc
-
-
-_WRITE_BLOCKED = re.compile(
-    r"(?:知识|文档|写入|保存|knowledge\.upsert|write|save)[^。；;\n]{0,32}"
-    r"(?:失败|受阻|拒绝|权限限制|被阻止|未成功|未完成|禁止|denied|blocked|failed|requires approval)|"
-    r"(?:无法|未能|未获批准|不能|未)(?:写入|保存)|could not (?:write|save)", re.I,
-)
-_DENIED_REASON = re.compile(
-    r"(?:权限|审批|授权).{0,12}(?:拒绝|限制|阻止|未通过|失败|不足)|"
-    r"(?:没有|无|缺少|未获)(?:权限|授权)|permission denied|approval required|not authorized", re.I,
-)
 
 
 def load_workflow_requirements(path: Path) -> dict[str, Any]:
@@ -490,97 +477,19 @@ def create_server(
                 hints = {}
             elif pending:
                 try:
-                    catalog = forest.review_catalog(root)
+                    review = forest.open_review(root)
                 except (ValueError, OSError) as exc:
                     raise ToolError(f"knowledge_invalid: 请用 forest.validate 核查。{exc}") from exc
                 for task_id, entries in pending.items():
-                    deferred = isinstance(entries, dict) and "deferred" in entries
-                    if deferred:
-                        try:
-                            baseline = json.loads(entries["deferred"])
-                            forest_knowledge.validate_baseline(baseline)
-                        except (ValueError, TypeError) as exc:
-                            raise ToolError(
-                                f"state_invalid: 任务 {task_id} 的延迟复核状态损坏，请检查任务记录。"
-                            ) from exc
-                        changed = entries.get("changed_paths")
-                        criteria = entries.get("criteria")
-                        if ("title" not in entries or "criteria" not in entries or "verification" not in entries
-                                or not isinstance(entries["title"], str)
-                                or not isinstance(entries["verification"], str)
-                                or not isinstance(criteria, list) or not all(isinstance(item, str) for item in criteria)
-                                or not isinstance(entries.get("stamps", {}), dict)
-                                or not isinstance(entries.get("partial", False), bool)
-                                or (changed is not None
-                                    and (not isinstance(changed, list)
-                                         or not all(isinstance(path, str) for path in changed)))):
-                            raise ToolError(
-                                f"state_invalid: 任务 {task_id} 的延迟复核状态损坏，请检查任务记录。"
-                            )
-                        if "materialized" in entries:
-                            stored = entries.get("notes", [])
-                            if not isinstance(stored, list) or not all(isinstance(note, str) for note in stored):
-                                raise ToolError(
-                                    f"state_invalid: 任务 {task_id} 的延迟复核状态损坏，请检查任务记录。"
-                                )
-                            notes.extend(note for note in stored
-                                         if forest_knowledge.retained_note(note, baseline, catalog))
-                            entries = entries["materialized"]
-                        else:
-                            # Completed while the forest was unreadable: derive the review once and keep it.
-                            payload = entries
-                            try:
-                                entries, note = forest_knowledge.review_candidates(
-                                    root, catalog, payload["title"], payload["deferred"],
-                                    payload.get("changed_paths"), payload["criteria"],
-                                    payload["verification"], stamps=payload.get("stamps"),
-                                    partial=payload.get("partial", False),
-                                )
-                            except (ValueError, OSError) as exc:
-                                raise ToolError(
-                                    f"state_invalid: 任务 {task_id} 的延迟复核状态损坏，请检查任务记录。{exc}"
-                                ) from exc
-                            if note:
-                                notes.append(note)
-                            # Store even an empty result so later checks keep the completion-time view.
-                            payload.update(materialized=entries, notes=[note] if note else [])
-                            try:
-                                coordinator.store_deferred_knowledge(str(root), task_id, json.dumps(payload),
-                                                                     session_id)
-                            except CoordinationError as exc:
-                                raise ToolError(str(exc)) from exc
-                    if not forest_knowledge.valid_pending(entries, allow_empty=deferred):
-                        raise ToolError(f"state_invalid: 任务 {task_id} 的知识复核状态损坏，请检查任务记录。")
-                    explained = reasons.get(task_id, {})
-                    # Keep resolved positions as None so paging offsets survive updates between pages.
-                    slots = forest_knowledge.outstanding(catalog, entries, True)
-                    if explained and any(slots) and (
-                        _WRITE_BLOCKED.search(evidence[task_id])
-                        or any(_WRITE_BLOCKED.search(reason) or _DENIED_REASON.search(reason)
-                               for reason in explained.values())
-                    ):
-                        notes.append(f"{task_id} 知识写入受阻，恢复写入后请保存条目并重新复核。")
-                        explained = {}
-                    if explained:
-                        # Accept reasons for items resolved since the hint, so a full retry stays valid.
-                        known = {handle for key, value in entries.items()
-                                 for handle in (value["checks"] if key in forest_knowledge.KINDS else [key])}
-                        # A kind-only check may cite an existing entry ID of its kind, even if the
-                        # check was already satisfied by an update since the hint.
-                        kinds = {key for key, value in entries.items()
-                                 if key in forest_knowledge.KINDS and key in value["checks"]}
-                        cited = {key for key in explained.keys() - known
-                                 if key in catalog.rows and catalog.rows[key]["kind"] in kinds}
-                        if explained.keys() - known - cited:
-                            raise ToolError(
-                                "knowledge_reason_invalid: 请使用待核对的条目 ID 或返回的 key；"
-                                "仅按类型整体核对的条目可用类型名。"
-                            )
-                        def settled(item):
-                            return ((item.get("id") or item.get("key") or item["kind"]) in explained
-                                    or ("id" not in item and "key" not in item
-                                        and any(catalog.rows[key]["kind"] == item["kind"] for key in cited)))
-                        slots = [None if item is not None and settled(item) else item for item in slots]
+                    try:
+                        slots, explained, updated, notices = review.resolve(
+                            task_id, entries, evidence[task_id], reasons.get(task_id, {}),
+                        )
+                        notes.extend(notices)
+                        if updated is not None:
+                            coordinator.store_deferred_knowledge(str(root), task_id, json.dumps(updated), session_id)
+                    except (ValueError, CoordinationError) as exc:
+                        raise ToolError(str(exc)) from exc
                     start = offsets.get(task_id, offset) if offsets else offset
                     hint = review_hint(slots, start)
                     if hint:
@@ -818,7 +727,7 @@ def create_server(
             changed_paths = [changed_paths]
         if changed_paths is not None:
             try:
-                forest_knowledge.validate_changed_paths(changed_paths)
+                forest.validate_changed_paths(changed_paths)
             except (ValueError, OSError) as exc:
                 raise ToolError(f"knowledge_invalid: 请核对 changed_paths。{exc}") from exc
         try:
@@ -830,45 +739,29 @@ def create_server(
         # A task claimed before baselines existed is reviewed against the state at completion.
         baseline = task["knowledge_state"] if task and task["knowledge_state"] is not None \
             else UNKNOWN_KNOWLEDGE_BASELINE
-        pending = {}
         review = None
         warning = ""
-        catalog = None
-        forest_disabled = False
-        if task:
-            review_root = forest.review_root(Path(root))
-            if review_root is None:
-                forest_disabled = True
+        state = None
+        if task and (review_root := forest.review_root(Path(root))) is not None:
+            criteria = task_criteria(task)
+            try:
+                snapshot = forest.open_review(review_root)
+            except (ValueError, OSError) as exc:
+                warning = f"knowledge_invalid: 已完成，知识复核延迟到森林恢复后交付时检查。请用 forest.validate 核查。{exc}"
+                try:
+                    payload = forest.defer_review(review_root, task["title"], baseline, changed_paths,
+                                                  criteria, verification)
+                except (ValueError, TypeError) as error:
+                    raise ToolError(f"state_invalid: {error}") from error
+                state = json.dumps(payload, ensure_ascii=False)
             else:
                 try:
-                    catalog = forest.review_catalog(review_root)
-                except (ValueError, OSError) as exc:
-                    # A broken document must not prevent completing the task that repairs it.
-                    warning = f"knowledge_invalid: 已完成，知识复核延迟到森林恢复后交付时检查。请用 forest.validate 核查。{exc}"
-        if catalog is not None:
-            criteria = task_criteria(task)
-            try:
-                pending, warning = forest_knowledge.review_candidates(
-                    Path(root), catalog, task["title"], baseline, changed_paths,
-                    criteria, verification,
-                )
-                review = review_hint(forest_knowledge.outstanding(catalog, pending, True))
-            except ValueError as exc:
-                raise ToolError(f"state_invalid: {exc}") from exc
-        # Defer review with the claim baseline when the forest is unreadable.
-        state = json.dumps(pending) if pending else None
-        if task and catalog is None and not forest_disabled:
-            criteria = task_criteria(task)
-            payload = {"deferred": baseline, "title": task["title"], "criteria": criteria,
-                       "verification": verification, "changed_paths": changed_paths}
-            try:
-                before = json.loads(baseline)
-                forest_knowledge.validate_baseline(before)
-            except (ValueError, TypeError) as exc:
-                raise ToolError(f"state_invalid: {exc}") from exc
-            if changed_paths is None and not before.get("unknown") and "incomplete" in before:
-                payload.update(forest.deferred_snapshot(Path(root), before["paths"]))
-            state = json.dumps(payload, ensure_ascii=False)
+                    pending, slots, warning = snapshot.complete(task["title"], baseline, changed_paths,
+                                                                criteria, verification)
+                except ValueError as exc:
+                    raise ToolError(f"state_invalid: {exc}") from exc
+                review = review_hint(slots)
+                state = json.dumps(pending) if pending else None
         with lease_errors():
             coordinator.complete(project, agent, task_id, verification, session_id,
                                  knowledge_state=state, claim=claim)
@@ -1253,8 +1146,8 @@ def create_server(
     @lru_cache(maxsize=128)
     def task_history(
         root: Path, session_id: str, task_id: str, claim: str | None,
-    ) -> forest_knowledge.DeliveryHistory:
-        return forest_knowledge.DeliveryHistory()
+    ):
+        return forest.new_history()
 
     def history_scope(root: Path, session_id: str, task_id: str):
         if not session_id and not task_id:
@@ -1315,17 +1208,12 @@ def create_server(
         # A cache can only be evicted after another reader closes its SQLite connection.
         lock = nullcontext() if no_cache else file_lock(cache_path.parent / "retention")
         with lock, forest_config_errors():
-            report = find_context(
+            report = forest.locate(
                 root, task, keywords=keywords or [], anchors=paths or [], max_results=max_results,
                 use_cache=not no_cache, cache_path=cache_path,
                 knowledge_limit=knowledge_limit, knowledge_offset=knowledge_offset,
                 knowledge_history=knowledge_history(root, session_id, task_id),
             )
-            try:
-                forest.check_mirror(root, remember=not no_cache)
-            except OSError as exc:
-                if knowledge_limit:
-                    report["knowledge_error"] = str(exc)
             if not no_cache:
                 if cache_path.is_file():
                     cache_path.touch()
@@ -1380,16 +1268,8 @@ def create_server(
         root = knowledge_root(project_root)
         history = knowledge_history(root, session_id, task_id)
         try:
-            if bool(entry_id) == bool(task.strip()):
-                raise ValueError("请指定 entry_id 或 task 中的一项")
-            if entry_id and kind:
-                raise ValueError("kind 仅用于按任务检索")
-            if entry_id:
-                row = forest_knowledge.read(root, entry_id)
-                if history is not None:
-                    history.remember(row)
-                return {"report": row}
-            return knowledge_guidance(forest_knowledge.search(root, task, [], [], [], limit, offset, kind, history))
+            report = forest.read_knowledge(root, entry_id, task, limit, offset, kind, history)
+            return {"report": report} if entry_id else knowledge_guidance(report)
         except (ValueError, OSError) as exc:
             raise ToolError(f"knowledge_invalid: {exc}") from exc
 
@@ -1406,7 +1286,7 @@ def create_server(
         Use supersedes for a new ADR."""
         root = knowledge_root(project_root, writing=True)
         guard = nullcontext()
-        if entry_id and not forest_knowledge.ID.fullmatch(entry_id):
+        if entry_id and not forest.valid_entry_id(entry_id):
             raise ToolError("knowledge_invalid: 无效的知识 ID")
         if isinstance(revision, str):
             revision = revision.strip()
@@ -1427,18 +1307,10 @@ def create_server(
             revision = seen
             guard = coordinator.claimed_edit(str(root), task_id, session_id, agent, entry_id, revision, claim)
 
-        @contextmanager
-        def guarded_write():
-            with guard:
-                # Recheck after waiting for the knowledge lock and validating the lease.
-                forest.check_mirror(root, remember=True, initialize=True)
-                yield
-
         try:
-            row = forest_knowledge.upsert(
-                root, forest.lock_path(root), kind, title, content, topic=topic, related_paths=related_paths,
+            row = forest.write_knowledge(
+                root, guard, kind, title, content, topic=topic, related_paths=related_paths,
                 entry_id=entry_id, revision=revision, supersedes=supersedes, keep_reference=keep_reference,
-                write_guard=guarded_write(),
             )
             if "skipped" in row:
                 return {"report": row}

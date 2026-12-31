@@ -15,15 +15,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+import workflow_schema
 from state_audit import perform
 from yaml_common import (
     YamlError,
     atomic_write_text,
     atomic_write_yaml,
-    is_timestamp,
     load_yaml,
-    nonempty_string,
-    require_keys,
     utc_now,
 )
 
@@ -60,14 +58,14 @@ TASK_FIELDS = {
 
 
 def nullable_timestamp(value: Any) -> bool:
-    return value is None or is_timestamp(value)
+    return value is None or workflow_schema.is_timestamp(value)
 
 
 def string_list(value: Any, allow_empty: bool = True) -> bool:
     return (
         isinstance(value, list)
         and (allow_empty or bool(value))
-        and all(nonempty_string(item) for item in value)
+        and all(workflow_schema.nonempty_string(item) for item in value)
     )
 
 
@@ -125,7 +123,7 @@ def normalize_development_requirements(data: dict[str, Any]) -> None:
 
 
 def validate_requirements_data(data: Any) -> list[str]:
-    errors = require_keys(
+    errors = workflow_schema.require_keys(
         data,
         {"schema_version", "session", "next_requirement_number", "requirements", "response_review"},
         {"requirements_generation"},
@@ -140,16 +138,16 @@ def validate_requirements_data(data: Any) -> list[str]:
         errors.append("requirements_generation 必须是非负整数")
     session = data.get("session")
     errors.extend(
-        require_keys(session, {"id", "project_root", "created_at", "updated_at"}, context="session")
+        workflow_schema.require_keys(session, {"id", "project_root", "created_at", "updated_at"}, context="session")
     )
     if isinstance(session, dict):
-        if not nonempty_string(session.get("id")):
+        if not workflow_schema.nonempty_string(session.get("id")):
             errors.append("session.id 必须是非空字符串")
         root = session.get("project_root")
-        if not nonempty_string(root) or not os.path.isabs(root):
+        if not workflow_schema.nonempty_string(root) or not os.path.isabs(root):
             errors.append("session.project_root 必须是绝对路径")
         for key in ("created_at", "updated_at"):
-            if not is_timestamp(session.get(key)):
+            if not workflow_schema.is_timestamp(session.get(key)):
                 errors.append(f"session.{key} 必须是带时区时间")
     next_number = data.get("next_requirement_number")
     if isinstance(next_number, bool) or not isinstance(next_number, int) or next_number < 1:
@@ -162,7 +160,7 @@ def validate_requirements_data(data: Any) -> list[str]:
     optional = {"polarity", "scope", "task_ids", "source_quote", "expires_when", "origin"}
     for index, requirement in enumerate(requirements):
         context = f"requirements[{index}]"
-        errors.extend(require_keys(requirement, {"id", "text"}, optional, context))
+        errors.extend(workflow_schema.require_keys(requirement, {"id", "text"}, optional, context))
         if not isinstance(requirement, dict):
             continue
         requirement_id = requirement.get("id")
@@ -170,7 +168,7 @@ def validate_requirements_data(data: Any) -> list[str]:
             errors.append(f"{context}.id 格式无效")
         else:
             ids.append(requirement_id)
-        if not nonempty_string(requirement.get("text")):
+        if not workflow_schema.nonempty_string(requirement.get("text")):
             errors.append(f"{context}.text 必须是非空字符串")
         if requirement.get("polarity", "required") not in ("required", "forbidden"):
             errors.append(f"{context}.polarity 无效")
@@ -186,19 +184,19 @@ def validate_requirements_data(data: Any) -> list[str]:
             if "expires_when" in requirement:
                 errors.append(f"{context} session 范围应省略 expires_when")
         else:
-            if not nonempty_string(requirement.get("expires_when")):
+            if not workflow_schema.nonempty_string(requirement.get("expires_when")):
                 errors.append(f"{context} 非 session 范围必须有 expires_when")
             if scope == "task" and not string_list(task_ids, allow_empty=False):
                 errors.append(f"{context} task 范围至少需要一个 task_id")
             if scope != "task" and task_ids:
                 errors.append(f"{context} 仅 task 范围可包含 task_ids")
-        if "source_quote" in requirement and not nonempty_string(requirement["source_quote"]):
+        if "source_quote" in requirement and not workflow_schema.nonempty_string(requirement["source_quote"]):
             errors.append(f"{context}.source_quote 必须是非空字符串")
         if "origin" in requirement:
             origin = requirement["origin"]
             keys = {"session_id", "item_id", "user_evidence"}
             if not isinstance(origin, dict) or set(origin) != keys or not all(
-                nonempty_string(origin[key]) for key in keys
+                workflow_schema.nonempty_string(origin[key]) for key in keys
             ):
                 errors.append(f"{context}.origin 必须包含来源会话、条目和用户依据")
     if len(ids) != len(set(ids)):
@@ -208,10 +206,10 @@ def validate_requirements_data(data: Any) -> list[str]:
         if used_numbers and next_number <= max(used_numbers):
             errors.append("next_requirement_number 必须大于所有已用编号")
     review = data.get("response_review")
-    errors.extend(require_keys(review, {"results"}, {"reviewed_at"}, "response_review"))
+    errors.extend(workflow_schema.require_keys(review, {"results"}, {"reviewed_at"}, "response_review"))
     if isinstance(review, dict):
         reviewed_at = review.get("reviewed_at")
-        if "reviewed_at" in review and not is_timestamp(reviewed_at):
+        if "reviewed_at" in review and not workflow_schema.is_timestamp(reviewed_at):
             errors.append("response_review.reviewed_at 必须是带时区时间")
         results = review.get("results")
         if not isinstance(results, list):
@@ -221,7 +219,7 @@ def validate_requirements_data(data: Any) -> list[str]:
         for index, result in enumerate(results):
             context = f"response_review.results[{index}]"
             errors.extend(
-                require_keys(result, {"requirement_id", "status", "evidence"}, {"reason"}, context)
+                workflow_schema.require_keys(result, {"requirement_id", "status", "evidence"}, {"reason"}, context)
             )
             if not isinstance(result, dict):
                 continue
@@ -233,10 +231,10 @@ def validate_requirements_data(data: Any) -> list[str]:
             review_status = result.get("status")
             if not isinstance(review_status, str) or review_status not in REVIEW_STATUSES:
                 errors.append(f"{context}.status 无效")
-            if not nonempty_string(result.get("evidence")):
+            if not workflow_schema.nonempty_string(result.get("evidence")):
                 errors.append(f"{context}.evidence 必须是非空字符串")
             if result.get("status") == "unmet":
-                if not nonempty_string(result.get("reason")):
+                if not workflow_schema.nonempty_string(result.get("reason")):
                     errors.append(f"{context} unmet 必须提供 reason")
             elif "reason" in result:
                 errors.append(f"{context} 非 unmet 应省略 reason")
@@ -251,14 +249,14 @@ def validate_requirements_data(data: Any) -> list[str]:
 
 
 def validate_todos_data(data: Any) -> list[str]:
-    errors = require_keys(
+    errors = workflow_schema.require_keys(
         data, {"schema_version", "updated_at", "next_task_number", "tasks"}, context="todos"
     )
     if errors:
         return errors
     if data.get("schema_version") != "1.0":
         errors.append("schema_version 必须是字符串 '1.0'")
-    if not is_timestamp(data.get("updated_at")):
+    if not workflow_schema.is_timestamp(data.get("updated_at")):
         errors.append("updated_at 必须是带时区时间")
     next_number = data.get("next_task_number")
     if isinstance(next_number, bool) or not isinstance(next_number, int) or next_number < 1:
@@ -272,7 +270,7 @@ def validate_todos_data(data: Any) -> list[str]:
     ids = []
     for index, task in enumerate(tasks):
         context = f"tasks[{index}]"
-        errors.extend(require_keys(task, required, optional, context))
+        errors.extend(workflow_schema.require_keys(task, required, optional, context))
         if not isinstance(task, dict):
             continue
         task_id = task.get("id")
@@ -280,7 +278,7 @@ def validate_todos_data(data: Any) -> list[str]:
             errors.append(f"{context}.id 格式无效")
         else:
             ids.append(task_id)
-        if not nonempty_string(task.get("title")):
+        if not workflow_schema.nonempty_string(task.get("title")):
             errors.append(f"{context}.title 必须是非空字符串")
         if not string_list(task.get("acceptance_criteria"), allow_empty=False):
             errors.append(f"{context}.acceptance_criteria 至少需要一个非空条件")
@@ -288,35 +286,35 @@ def validate_todos_data(data: Any) -> list[str]:
         if not isinstance(status, str) or status not in TASK_STATUSES:
             errors.append(f"{context}.status 无效")
         for key in ("created_at", "updated_at"):
-            if not is_timestamp(task.get(key)):
+            if not workflow_schema.is_timestamp(task.get(key)):
                 errors.append(f"{context}.{key} 必须是带时区时间")
         for key in ("started_at", "completed_at", "accepted_at"):
-            if key in task and not is_timestamp(task[key]):
+            if key in task and not workflow_schema.is_timestamp(task[key]):
                 errors.append(f"{context}.{key} 存在时必须是带时区时间")
         dependencies = task.get("dependencies", [])
         if not isinstance(dependencies, list) or not all(isinstance(v, str) for v in dependencies):
             errors.append(f"{context}.dependencies 必须是字符串列表")
             dependencies = []
         verification = task.get("verification", [])
-        if not isinstance(verification, list) or not all(nonempty_string(v) for v in verification):
+        if not isinstance(verification, list) or not all(workflow_schema.nonempty_string(v) for v in verification):
             errors.append(f"{context}.verification 必须是字符串列表")
         for key in ("acceptance_evidence", "blocked_reason", "executor"):
-            if key in task and not nonempty_string(task[key]):
+            if key in task and not workflow_schema.nonempty_string(task[key]):
                 errors.append(f"{context}.{key} 必须是非空字符串")
         if status in ("working", "done", "accepted"):
-            if not nonempty_string(task.get("executor")):
+            if not workflow_schema.nonempty_string(task.get("executor")):
                 errors.append(f"{context} {status} 必须有 executor")
-            if not is_timestamp(task.get("started_at")):
+            if not workflow_schema.is_timestamp(task.get("started_at")):
                 errors.append(f"{context} {status} 必须有 started_at")
         if status in ("done", "accepted"):
-            if not is_timestamp(task.get("completed_at")):
+            if not workflow_schema.is_timestamp(task.get("completed_at")):
                 errors.append(f"{context} {status} 必须有 completed_at")
             if not string_list(verification, allow_empty=False):
                 errors.append(f"{context} {status} 至少需要一个 verification")
         if status == "accepted":
-            if not is_timestamp(task.get("accepted_at")):
+            if not workflow_schema.is_timestamp(task.get("accepted_at")):
                 errors.append(f"{context} accepted 必须有 accepted_at")
-            if not nonempty_string(task.get("acceptance_evidence")):
+            if not workflow_schema.nonempty_string(task.get("acceptance_evidence")):
                 errors.append(f"{context} accepted 必须有 acceptance_evidence")
         forbidden = {
             "todo": ("executor", "started_at", "completed_at", "accepted_at", "acceptance_evidence"),
@@ -394,7 +392,7 @@ def validate_document(path: Path, data: Any, kind: str) -> list[str]:
     errors = validate_requirements_data(data) if kind == "requirements" else validate_todos_data(data)
     if kind == "requirements" and isinstance(data, dict) and isinstance(data.get("session"), dict):
         root_value = data["session"].get("project_root")
-        if nonempty_string(root_value) and os.path.isabs(root_value):
+        if workflow_schema.nonempty_string(root_value) and os.path.isabs(root_value):
             root = Path(root_value).resolve()
             resolved_file = path.resolve()
             if resolved_file == root or root in resolved_file.parents:
@@ -517,7 +515,7 @@ def upsert_requirement(arguments: argparse.Namespace) -> dict[str, Any]:
         require_session(data, arguments.session_id, arguments.project_root)
         normalize_development_requirements(data)
         if arguments.id is None:
-            if not nonempty_string(arguments.text):
+            if not workflow_schema.nonempty_string(arguments.text):
                 raise StateError("新增要求必须提供 --text")
             number = data["next_requirement_number"]
             requirement_id = f"REQ-{number:03d}"
@@ -680,7 +678,7 @@ def transition_todo(arguments: argparse.Namespace) -> dict[str, Any]:
             raise StateError(f"非法状态迁移: {task['status']} → {arguments.to}")
         now = utc_now()
         if arguments.to == "working":
-            if not nonempty_string(arguments.executor):
+            if not workflow_schema.nonempty_string(arguments.executor):
                 raise StateError("转为 working 必须提供 --executor")
             status_by_id = {item["id"]: item["status"] for item in data["tasks"]}
             incomplete = [
@@ -706,7 +704,7 @@ def transition_todo(arguments: argparse.Namespace) -> dict[str, Any]:
             task["verification"] = arguments.verification
             task["completed_at"] = now
         else:
-            if not nonempty_string(arguments.acceptance_evidence):
+            if not workflow_schema.nonempty_string(arguments.acceptance_evidence):
                 raise StateError("转为 accepted 必须提供 --acceptance-evidence")
             task["acceptance_evidence"] = arguments.acceptance_evidence
             task["accepted_at"] = now

@@ -6,17 +6,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from yaml_common import nonempty_string, normalize_project_path
+import workflow_schema
 
 
 DEPENDENCY_KINDS = {"call", "config", "data", "event"}
 
 
 def resolve_target(source_directory: str, target: str) -> str:
-    target = normalize_project_path(target)
+    target = workflow_schema.normalize_project_path(target)
     if "/" in target or source_directory == ".":
         return target
-    return normalize_project_path(f"{source_directory}/{target}")
+    return workflow_schema.normalize_project_path(f"{source_directory}/{target}")
 
 
 def module_dependencies(data: dict[str, Any], source_directory: str) -> list[dict[str, str]]:
@@ -56,7 +56,7 @@ def validate_module_fields(
     if not isinstance(data, dict):
         return
     for key in ("boundary", "entry"):
-        if key in data and not nonempty_string(data[key]):
+        if key in data and not workflow_schema.nonempty_string(data[key]):
             errors.append(f"{context}.{key} 必须是非空字符串")
     dependencies = data.get("depends_on", [])
     if not isinstance(dependencies, list):
@@ -74,10 +74,10 @@ def validate_module_fields(
         target = dependency.get("target")
         reason = dependency.get("reason")
         kind = dependency.get("kind", "call")
-        if not nonempty_string(target):
+        if not workflow_schema.nonempty_string(target):
             errors.append(f"{item_context}.target 必须是非空字符串")
             continue
-        if not nonempty_string(reason):
+        if not workflow_schema.nonempty_string(reason):
             errors.append(f"{item_context}.reason 必须是非空字符串")
         if not isinstance(kind, str) or kind not in DEPENDENCY_KINDS:
             errors.append(f"{item_context}.kind 无效: {kind!r}")

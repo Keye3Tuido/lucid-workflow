@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 from typing import Any
 
 import forest_knowledge
+from forest_context import find_context
+from knowledge_review import KnowledgeReview, load_baseline
 from check_doc_forest import ConfigError, ForestChecker, MissingForestConfig, check_forest
 
 __all__ = ["ConfigError", "ForestAccess", "MissingForestConfig"]
@@ -86,3 +89,60 @@ class ForestAccess:
             return {"stamps": stamps, "partial": partial}
         except OSError:
             return {"partial": bool(paths)}
+
+    def open_review(self, root: Path) -> KnowledgeReview:
+        return KnowledgeReview(root, self.review_catalog(root))
+
+    def defer_review(self, root, title, baseline, changed_paths, criteria, verification):
+        before = load_baseline(baseline)
+        payload = {"deferred": baseline, "title": title, "criteria": criteria,
+                   "verification": verification, "changed_paths": changed_paths}
+        if changed_paths is None and not before.get("unknown") and "incomplete" in before:
+            payload.update(self.deferred_snapshot(root, before["paths"]))
+        return payload
+
+    @staticmethod
+    def validate_changed_paths(paths):
+        forest_knowledge.validate_changed_paths(paths)
+
+    @staticmethod
+    def valid_entry_id(entry_id: str) -> bool:
+        return forest_knowledge.ID.fullmatch(entry_id) is not None
+
+    @staticmethod
+    def new_history() -> forest_knowledge.DeliveryHistory:
+        return forest_knowledge.DeliveryHistory()
+
+    def locate(self, root, task, *, use_cache, knowledge_limit, **options):
+        report = find_context(root, task, use_cache=use_cache, knowledge_limit=knowledge_limit, **options)
+        try:
+            self.check_mirror(root, remember=use_cache)
+        except OSError as exc:
+            if knowledge_limit:
+                report["knowledge_error"] = str(exc)
+        return report
+
+    @staticmethod
+    def read_knowledge(root, entry_id, task, limit, offset, kind, history):
+        if bool(entry_id) == bool(task.strip()):
+            raise ValueError("请指定 entry_id 或 task 中的一项")
+        if entry_id and kind:
+            raise ValueError("kind 仅用于按任务检索")
+        if entry_id:
+            row = forest_knowledge.read(root, entry_id)
+            if history is not None:
+                history.remember(row)
+            return row
+        return forest_knowledge.search(root, task, [], [], [], limit, offset, kind, history)
+
+    def write_knowledge(self, root, guard, kind, title, content, **options):
+        @contextmanager
+        def guarded_write():
+            with guard:
+                # Recheck after waiting for the knowledge lock and validating the lease.
+                self.check_mirror(root, remember=True, initialize=True)
+                yield
+
+        return forest_knowledge.upsert(
+            root, self.lock_path(root), kind, title, content, write_guard=guarded_write(), **options,
+        )

@@ -17,7 +17,8 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from threading import Lock
 
-from yaml_common import atomic_write_text, file_lock, normalize_project_path
+import workflow_schema
+from yaml_common import atomic_write_text, file_lock
 
 
 ROOT = ".doc-forest/.doc-forest"
@@ -54,7 +55,7 @@ def _reference_only(kind: str, content: str, paths: list[str]) -> bool:
 
 
 def _relative(name: str) -> str:
-    normalized = normalize_project_path(name)
+    normalized = workflow_schema.normalize_project_path(name)
     if any(ord(char) < 32 for char in name) or any(
         ":" in part or part.endswith((" ", ".")) or part.casefold() in (".git", ".doc-forest")
         for part in normalized.split("/")

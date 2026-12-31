@@ -14,8 +14,9 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import workflow_schema
 import forest_knowledge
-from check_doc_forest import ConfigError, ForestChecker, normalize_project_path
+from check_doc_forest import ConfigError, ForestChecker
 from context_cache import ContextCache
 from module_model import module_dependencies, module_text
 
@@ -91,7 +92,7 @@ class ContextFinder:
         self.knowledge_history = knowledge_history
         self.task = task
         self.keywords = derive_keywords(task, keywords or [])
-        self.anchors = [normalize_project_path(value) for value in anchors or []]
+        self.anchors = [workflow_schema.normalize_project_path(value) for value in anchors or []]
         self.compact = max_results is None
         self.max_results = 1 if max_results is None else max_results
         self.max_file_bytes = max_file_bytes

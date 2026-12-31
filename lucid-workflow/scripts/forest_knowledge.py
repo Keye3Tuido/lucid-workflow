@@ -384,9 +384,33 @@ def _destination(catalog: Index, folder: Path, kind: str, key: str, size: int) -
         number += 1
 
 
+def _check_existing_spec(catalog, paths, title, content, distinct_from):
+    """Prompt for an optimistic edit, never infer which record to replace."""
+    if not paths:
+        return
+    numeric = re.compile(r"\d+|[一二两三四五六七八九十]+(?:个|条|次|位|项|字节|字符|天|秒)")
+    values = numeric.findall(content)
+    sources = set(paths)
+    candidates = []
+    for row in catalog.rows.values():
+        if row["kind"] != "spec" or not sources.intersection(row.get("related_paths", ())):
+            continue
+        previous = numeric.findall(row["content"])
+        if row["title"] == title or (previous and values and previous != values):
+            if distinct_from.get(row["id"]) != row["revision"]:
+                candidates.append(row["id"])
+    if candidates:
+        raise ValueError(
+            f"existing_spec 同一源码已有规格 {', '.join(candidates[:5])}。"
+            "先用 knowledge.read(entry_id=…) 核对全文，修改原规则须传 entry_id 和最新 revision，"
+            "保留其他内容并省略 topic。仅新增独立规则时传 distinct_from={旧条目ID: 最新revision}，逐项核对。"
+        )
+
+
 def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
            topic: str = "", related_paths: list[str] | None = None, entry_id: str = "",
-           revision: str = "", supersedes: str = "", keep_reference: bool = False, write_guard=None) -> dict:
+           revision: str = "", supersedes: str = "", keep_reference: bool = False, write_guard=None,
+           distinct_from: dict[str, str] | None = None) -> dict:
     if kind not in KINDS or not title.strip() or not content.strip() or "\n" in title or "\r" in title:
         raise ValueError("需要有效类型、单行标题和非空正文")
     if MARKER in title or MARKER in content:
@@ -404,7 +428,7 @@ def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
         catalog = index(root)
         old = catalog.rows.get(entry_id)
         if entry_id and (not old or old["revision"] != revision):
-            raise ValueError("revision_mismatch 请重新读取知识条目")
+            raise ValueError("revision_mismatch 请重新读取知识条目，使用最新 revision，不能用 entry_id 代替版本。")
         if not entry_id and revision:
             raise ValueError("revision 需要 entry_id")
         if old and (kind != old["kind"] or kind == "adr" or topic or supersedes):
@@ -439,6 +463,8 @@ def upsert(root: Path, lock: Path, kind: str, title: str, content: str, *,
                         and row.get("related_paths", []) == paths and row.get("supersedes", "") == supersedes
                         and (root / row["path"]).parent == folder and row["id"] not in catalog.replaced):
                     return dict(row)
+            if kind == "spec" and distinct_from is not None:
+                _check_existing_spec(catalog, paths, title, content, distinct_from)
             if supersedes and (supersedes in catalog.replaced or
                                catalog.rows.get(supersedes, {}).get("kind") != "adr"):
                 raise ValueError("被替代的 ADR 不存在或已有替代记录")
@@ -1347,12 +1373,16 @@ def _contract(acceptance, headline, paths, changed_paths):
             "contract_paths": sources, "headline": " ".join(headline)}
 
 
-def _contract_matches(row, check, fold):
+def _contract_numbers(text):
+    return {n.replace(",", "").replace("，", "") for n in NUMBER.findall(text)}
+
+
+def _contract_matches(row, check, fold, *, check_numbers=True):
     if not _in_scope(row.get("related_paths", []), check["contract_paths"], fold):
         return False
     text = check["text"]
-    numbers = {n.replace(",", "").replace("，", "") for n in NUMBER.findall(text)}
-    if not numbers <= _numbers(row):
+    numbers = _contract_numbers(text)
+    if check_numbers and not numbers <= _numbers(row):
         return False
     # A file may implement multiple unrelated rules. Compare the actual
     # requirement to the title and body even for an exact file match.
@@ -1365,13 +1395,48 @@ def _contract_matches(row, check, fold):
     return len(shared) >= minimum or _names_subject(row["title"], check["headline"].casefold())
 
 
+def _verification_details(verification, contract, changed_paths, acceptance):
+    # Normalize a zero-based prefix before clause splitting sees its argument comma.
+    if contract:
+        verification = re.sub(
+            r"\b[A-Za-z_$][\w$]*(?:\.[\w$]+)*\.(?:slice|substring|substr)\(\s*0\s*,\s*(\d+)\s*\)",
+            r"\1", verification,
+        )
+    details = []
+    for part in _affirmed(verification):
+        text = part
+        if changed_paths and len(changed_paths) == 1 and text.startswith(changed_paths[0]):
+            text = text.removeprefix(changed_paths[0]).strip()
+            # A line number and a quoted diff are evidence for the same expression.
+            diff = re.fullmatch(
+                r"""第\s*\d+\s*行\s*[从由]\s*["'“].+?["'”]\s*改为\s*["'“](.+?)["'”]""", text)
+            if diff and any(changed_paths[0] in clause and re.search(
+                    r"(?<!\w)" + re.escape(diff[1]) + r"(?!\w)", clause.rpartition("改为")[2])
+                    for clause in acceptance):
+                continue
+        match = re.fullmatch(
+            r"(?:仅)?(?:将|把)?([\u4e00-\u9fff]*?)上限\s*(?:[从由]\s*\d+\s*)?(?:改为|调整为|设为)\s*(\d+)", text)
+        if contract and match:
+            subject, value = match.groups()
+            # Only the actual bound counts, never an incidental exit code.
+            bound = rf"(?:最多|至多|超过|上限)\s*(?:展示|显示|保留|允许|输入|输出|截取)?\s*{value}(?![\d.])"
+            if any(subject in clause and re.search(bound, clause) for clause in acceptance if clause in contract["text"]):
+                continue
+        details.append(part)
+    return details
+
+
 def review_candidates(root: Path, catalog: Index, title: str, baseline: str, changed_paths: list[str] | None,
                       criteria: list[str], verification: str, *, stamps: dict | None = None,
                       partial: bool = False) -> tuple[dict, str]:
     acceptance = [part for text in criteria for part in _affirmed(text)]
-    details = [part for part in [*acceptance, *_affirmed(verification)]
-               if CHANGE.search(_mask_urls(part)) or POLICY_CHANGE.search(_mask_urls(part))
-               or ID.search(part.casefold())]
+
+    def review_details(contract):
+        evidence = _verification_details(verification, contract, changed_paths, acceptance)
+        return [part for part in acceptance + evidence
+                if CHANGE.search(_mask_urls(part)) or POLICY_CHANGE.search(_mask_urls(part))
+                or ID.search(part.casefold())]
+
     if isinstance(changed_paths, str):
         changed_paths = [changed_paths]
     if changed_paths is not None:
@@ -1382,15 +1447,15 @@ def review_candidates(root: Path, catalog: Index, title: str, baseline: str, cha
         raise ValueError("任务知识基线无法解析") from exc
     validate_baseline(before)
     cosmetic = COSMETIC.fullmatch(title.strip())
-    if cosmetic and not details:
+    if cosmetic and not review_details(None):
         return {}, ""
     unknown = bool(before.get("unknown") or "incomplete" not in before)
     touched, paths, warning = _changed_links(root, catalog, before, changed_paths, stamps, partial)
     headline = [] if cosmetic else _affirmed(title)
-    clauses = headline + details
+    contract = None if cosmetic else _contract(acceptance, headline, paths, changed_paths)
+    clauses = headline + review_details(contract)
     signals = _policy_signals(clauses)
     query = " ".join(_mask_urls(clause) for clause in clauses).casefold()
-    contract = None if cosmetic else _contract(acceptance, headline, paths, changed_paths)
     edits = bool(CHANGE.search(query) or signals or contract)
     versions = {key: entry[0] for key, entry in before["entries"].items()}
     if unknown:
@@ -1567,6 +1632,33 @@ def valid_pending(entries, allow_empty: bool = False) -> bool:
     return True
 
 
+def _boundary_hint(catalog, check, versions):
+    """Identify one changed near-match without accepting it or disclosing its body."""
+    required = _contract_numbers(check["text"])
+    if not required:
+        return {}
+    found = {}
+    for key, row in catalog.rows.items():
+        if (row["kind"] != "spec" or key in catalog.references or key in catalog.replaced
+                or versions.get(key) == row["revision"]):
+            continue
+        missing = required - _numbers(row)
+        if missing:
+            if not _contract_matches(row, check, catalog.fold, check_numbers=False):
+                continue
+            hint = {"candidate_id": key, "missing_numbers": sorted(missing)[:10]}
+        elif _in_scope(row.get("related_paths", []), check["contract_paths"], catalog.fold):
+            # Numbers alone are insufficient. Surface the original subject, never
+            # recommend overwriting an unrelated rule with the same limit.
+            hint = {"subject": check["subject"], "topic_mismatch": True}
+        else:
+            continue
+        if found:
+            return {}
+        found = hint
+    return found
+
+
 def outstanding(catalog: Index, pending: dict, include_resolved: bool = False) -> list[dict | None]:
     """Return only actionable identifiers. Superseding an ADR resolves its old ID.
     With include_resolved, resolved checkpoints stay as None to keep paging positions stable."""
@@ -1581,8 +1673,12 @@ def outstanding(catalog: Index, pending: dict, include_resolved: bool = False) -
                         items.append(None)
                     continue
                 item = {"kind": key}
+                if key == "spec" and "contract_paths" in check:
+                    item.update(_boundary_hint(catalog, check, version["versions"]))
                 if handle != key:
                     item.update(key=handle, subject=check["subject"])
+                elif len(version["checks"]) > 1:
+                    item["subject"] = check["subject"]
                 items.append(item)
         elif key not in catalog.replaced:
             row = catalog.rows.get(key)

@@ -241,13 +241,20 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
 
     @with_clients
     async def test_chinese_argument_limit_is_not_cleared_by_status_query(self):
-        self.review_project()
+        root = self.review_project()
+        (root / "generate.sh").write_text("before")
+        previous = self.data(await self.call(0, "knowledge.upsert", {
+            "project_root": str(root), "kind": "spec", "title": "脚本位置参数上限",
+            "content": "允许两个位置参数，超限退出 2。", "related_paths": ["generate.sh"],
+        }))["report"]
         session = {"project": self.project, "session_id": "session-a"}
         task = self.data(await self.call(0, "tasks.add", {
             **session, "agent": "A", "title": "拒绝脚本多余参数",
             "acceptance_criteria": ["超过一个位置参数时在创建目录前向 stderr 输出用法并退出 2"],
         }))["task_id"]
         done = await self.finish_review_task(task, changed_paths=["generate.sh"])
+        self.assertIn(previous["id"], done["next_action"])
+        self.assertIn("knowledge.read", done["next_action"])
         status = self.data(await self.call(0, "workflow.checkpoint", {**session, "task_ids": [task]}))
         self.assertEqual(status["knowledge_review"], done["knowledge_review"])
         self.assertIn("knowledge.upsert", status["next_action"])
@@ -529,6 +536,77 @@ class McpWireExperiments(unittest.IsolatedAsyncioTestCase):
             "project": self.project, "task_id": task_id, "session_id": "session-a",
             "agent": "A", "verification": "已验证", **extra,
         }))
+
+    @with_clients
+    async def test_checkpoint_warns_until_this_sessions_work_is_complete(self):
+        self.review_project()
+        task = await self.add_task("检查订单")
+        await self.claim(0)
+        args = {"project": self.project, "project_root": self.project, "session_id": "session-a",
+                "requirement_results": []}
+        status = self.data(await self.call(0, "workflow.checkpoint", args))
+        self.assertTrue(status["requirements_passed"])
+        self.assertIn(task, status["warning"])
+        self.assertIn("tasks.complete", status["next_action"])
+        other = self.data(await self.call(1, "workflow.checkpoint", {**args, "session_id": "session-b"}))
+        self.assertNotIn("warning", other)
+        await self.finish_review_task(task)
+        current = self.data(await self.call(0, "requirements.list_readonly", {
+            "project_root": self.project, "session_id": "session-a",
+        }))
+        passed = self.data(await self.call(0, "workflow.checkpoint", {**args, "revision": current["revision"]}))
+        self.assertTrue(passed["requirements_passed"])
+        self.assertNotIn("warning", passed)
+
+    @with_clients
+    async def test_new_limit_requires_review_of_existing_spec(self):
+        self.review_project()
+        base = {"project_root": self.project, "kind": "spec", "related_paths": ["order.py"]}
+        first = {**base, "title": "参数数量", "content": "最多 1 个位置参数"}
+        original = self.data(await self.call(0, "knowledge.upsert", first))["report"]
+        update = {**base, "title": "脚本位置参数规则", "content": "允许两个位置参数，超过 2 个就退出"}
+        self.assert_tool_error(await self.call(1, "knowledge.upsert", update),
+                               "existing_spec", original["id"])
+        row = self.data(await self.call(1, "knowledge.read", {
+            "project_root": self.project, "entry_id": original["id"],
+        }))["report"]
+        self.assertEqual(row["content"], first["content"])
+        edit = {**update, "entry_id": row["id"], "revision": row["revision"]}
+        changed = self.data(await self.call(1, "knowledge.upsert", edit))["report"]
+        self.assertEqual(changed["id"], original["id"])
+        self.assert_tool_error(await self.call(0, "knowledge.upsert", edit), "revision_mismatch", "重新读取")
+        self.assertEqual(self.data(await self.call(0, "knowledge.upsert", update))["report"]["id"], row["id"])
+        extra = {**base, "title": "文件数", "content": "最多 4 个文件"}
+        for reviewed in ({}, {row["id"]: row["revision"]}, {"unknown": changed["revision"]}):
+            self.assert_tool_error(await self.call(0, "knowledge.upsert", {
+                **extra, "distinct_from": reviewed,
+            }), "existing_spec", row["id"])
+        independent = self.data(await self.call(0, "knowledge.upsert", {
+            **extra, "distinct_from": {row["id"]: changed["revision"]},
+        }))["report"]
+        self.assertNotEqual(independent["id"], original["id"])
+
+    @with_clients
+    async def test_checkpoint_identifies_missing_boundary_in_updated_spec(self):
+        root = self.review_project()
+        session = {"project": self.project, "session_id": "session-a"}
+        task = self.data(await self.call(0, "tasks.add", {
+            **session, "agent": "A", "title": "订单压缩工具单文件上限",
+            "acceptance_criteria": ["压缩结果恰好 1048576 字节时允许", "压缩结果 1048577 字节时返回 error"],
+        }))["task_id"]
+        (root / "order.py").write_text("after")
+        await self.finish_review_task(task, changed_paths=["order.py"])
+        spec = {"project_root": self.project, "kind": "spec", "title": "订单压缩工具单文件上限",
+                "content": "压缩结果最多允许 1048576 字节，超过返回 error", "related_paths": ["order.py"]}
+        saved = self.data(await self.call(0, "knowledge.upsert", spec))["report"]
+        args = {**session, "project_root": self.project, "requirement_results": []}
+        self.assert_tool_error(await self.call(0, "workflow.checkpoint", args),
+                               "knowledge_review_required", "1048577")
+        self.data(await self.call(0, "knowledge.upsert", {
+            **spec, "entry_id": saved["id"], "revision": saved["revision"],
+            "content": spec["content"] + "，例如 1048577 字节",
+        }))
+        self.assertTrue(self.data(await self.call(0, "workflow.checkpoint", args))["requirements_passed"])
 
     @with_clients
     async def test_behavioral_criteria_require_a_retrievable_spec(self):

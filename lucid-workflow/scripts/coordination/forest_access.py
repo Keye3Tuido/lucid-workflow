@@ -125,9 +125,9 @@ class ForestAccess:
     @staticmethod
     def read_knowledge(root, entry_id, task, limit, offset, kind, history):
         if bool(entry_id) == bool(task.strip()):
-            raise ValueError("请指定 entry_id 或 task 中的一项")
+            raise ValueError("请指定 entry_id 或 task 中的一项。查全文只传 project_root 和 entry_id，省略 task、kind。搜索只传 project_root 和 task，省略 entry_id。")
         if entry_id and kind:
-            raise ValueError("kind 仅用于按任务检索")
+            raise ValueError("kind 仅用于按任务检索。查全文只传 project_root 和 entry_id，省略 task、kind。")
         if entry_id:
             row = forest_knowledge.read(root, entry_id)
             if history is not None:

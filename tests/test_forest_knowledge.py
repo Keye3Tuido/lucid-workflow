@@ -60,6 +60,34 @@ class KnowledgeTests(unittest.TestCase):
         (root / "order.py").write_text("def restore_order(): pass\n")
         return root
 
+    def test_translated_rule_with_same_number_needs_topic_evidence(self):
+        before = knowledge.review_baseline(self.root)
+        row = self.add("删除预览", "最多展示 120 个 Unicode 码点", "spec", related_paths=["order.py"])
+        catalog = knowledge.index(self.root)
+        pending, _ = knowledge.review_candidates(
+            self.root, catalog, "Limit delete-message preview", before, ["order.py"],
+            ["Delete-message confirmation preview displays at most 120 Unicode code points"], "",
+        )
+        hints = knowledge.outstanding(catalog, pending)
+        self.assertTrue(hints[0]["topic_mismatch"])
+        self.assertIn("preview", hints[0]["subject"])
+        self.assertNotIn("candidate_id", hints[0])
+        self.add("删除预览 (delete-message preview)", row["content"], "spec",
+                 entry_id=row["id"], revision=row["revision"])
+        self.assertEqual(knowledge.outstanding(knowledge.index(self.root), pending), [])
+
+    def test_pending_primary_subject_visible_after_behavior_is_recorded(self):
+        before = knowledge.review_baseline(self.root)
+        self.add("位置参数", "最多允许 2 个位置参数，超限返回错误", "spec", related_paths=["order.py"])
+        catalog = knowledge.index(self.root)
+        pending, _ = knowledge.review_candidates(
+            self.root, catalog, "调整位置参数", before, ["order.py"],
+            ["最多允许 2 个位置参数"], '静态检查：将另一处缓存上限判断改为 "count" > 5',
+        )
+        hints = knowledge.outstanding(catalog, pending)
+        self.assertEqual(len(hints), 1)
+        self.assertIn("缓存", hints[0]["subject"])
+
     def test_review_ignores_unrelated_rules_and_rechecks_dependent_scenario(self):
         links = {"related_paths": ["order.py"]}
         for title in ("导出权限", "客户邮箱", "文件名", "发票编号"):
@@ -2317,6 +2345,45 @@ class KnowledgeTests(unittest.TestCase):
         )
         self.add("事件保留期", "30 天", "spec", related_paths=["src/report.py"])
         self.assertEqual(knowledge.outstanding(knowledge.index(self.root), pending), [{"kind": "spec"}])
+
+    def test_verification_call_does_not_duplicate_an_accepted_limit(self):
+        before = knowledge.review_baseline(self.root)
+        catalog = knowledge.index(self.root)
+        for limit in (140, 160):
+            with self.subTest(limit=limit):
+                pending, _ = knowledge.review_candidates(
+                    self.root, catalog, "调整删除消息预览", before, ["src/order.py"],
+                    ["删除消息确认框预览最多展示140个Unicode码点，超出时追加一个省略号"],
+                    f"静态核对，已用数组展开，上限改为 points.slice(0, {limit})，空消息不变。",
+                )
+                items = knowledge.outstanding(catalog, pending)
+                self.assertEqual(len(items), 1 if limit == 140 else 2)
+                checks = pending["spec"]["checks"].values()
+                self.assertTrue(any("140" in check["subject"] for check in checks))
+
+    def test_verification_limit_requires_same_subject_and_boundary(self):
+        before = knowledge.review_baseline(self.root)
+        for subject, limit, count in (("参数", 3, 1), ("库存", 3, 2), ("参数", 2, 2)):
+            with self.subTest(subject=subject, limit=limit):
+                catalog = knowledge.index(self.root)
+                pending, _ = knowledge.review_candidates(
+                    self.root, catalog, "调整脚本参数", before, ["src/order.py"],
+                    ["超过 3 个位置参数时输出用法并以 2 退出"],
+                    f"静态核对：src/order.py 仅将{subject}上限由 1 改为 {limit}，未执行。",
+                )
+                self.assertEqual(len(knowledge.outstanding(catalog, pending)), count)
+
+    def test_source_line_repeating_an_accepted_expression_is_not_a_new_rule(self):
+        before = knowledge.review_baseline(self.root)
+        catalog = knowledge.index(self.root)
+        for limit in (3, 4):
+            with self.subTest(limit=limit):
+                pending, _ = knowledge.review_candidates(
+                    self.root, catalog, "调整位置参数上限为 3", before, ["src/order.py"],
+                    ["src/order.py 参数数量检查由超过 2 个位置参数改为超过 3 个位置参数（$# -gt 3）时拒绝"],
+                    f'静态核对：src/order.py 第6行由 "$# -gt 2" 改为 "$# -gt {limit}"。',
+                )
+                self.assertEqual(len(knowledge.outstanding(catalog, pending)), 1 if limit == 3 else 2)
 
     def test_review_distinguishes_coordinated_topics(self):
         before = knowledge.review_baseline(self.root)

@@ -1230,6 +1230,15 @@ class Coordinator:
             (self.project_key(project), session_id),
         )[0]["count"]
 
+    def first_working_task(self, project: str, session_id: str) -> str | None:
+        """Check the entire session, independent of task list pagination."""
+        rows = self._read(
+            """SELECT id FROM tasks WHERE project=? AND session_id=? AND status='working'
+               ORDER BY length(id), id LIMIT 1""",
+            (self.project_key(project), session_id),
+        )
+        return rows[0]["id"] if rows else None
+
     def tasks(self, project: str, *, limit: int = -1, after: str = "", active: bool = False) -> list[dict]:
         tasks = self._read(
             """SELECT project, id, title, status, executor, session_id, lease_until, verification,

@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 
 if __package__:
@@ -35,6 +36,22 @@ class ForestAccessTests(unittest.TestCase):
         self.assertEqual(slots, [{"kind": "spec"}])
         self.assertNotIn("materialized", saved)
         self.assertEqual(review.resolve("TASK-001", frozen, "通过", {}), (slots, {}, None, notes))
+
+    def test_only_suggest_a_unique_direct_spec_on_a_page_requesting_one(self):
+        def save(title):
+            return self.access.write_knowledge(
+                self.root, nullcontext(), "spec", title, title, related_paths=["order.py"],
+            )
+
+        first = save("满 7900 分免邮")
+        suggest = self.access.open_review(self.root).suggested_spec
+        items = [{"kind": "spec"}]
+        self.assertEqual(suggest(["order.py"], items), first["id"])
+        self.assertIsNone(suggest(["order.py"], [{"kind": "decision"}]))
+        self.assertIsNone(suggest(["other.py"], items))
+        self.assertIsNone(suggest(["order.py", "other.py"], items))
+        save("订单支付后不可改价")
+        self.assertIsNone(self.access.open_review(self.root).suggested_spec(["order.py"], items))
 
     def test_missing_invalid_and_offline_are_distinct(self):
         self.config.write_text("invalid")

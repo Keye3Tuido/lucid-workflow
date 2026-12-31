@@ -109,9 +109,10 @@ class ClaimResult(ReviewWarning):
 
 
 REVIEW_ACTION = (
-    "尚未交付。行为变化请现在用 knowledge.upsert 保存规则、边界和例外，"
+    "尚未交付。同一规则的代码实现和行为边界写在同一条规格中，不能用 distinct_from 拆成多条。"
+    "行为变化请现在用 knowledge.upsert 保存规则、边界和例外，"
     "行为规格用 kind=spec，其他条目按提示类型处理，related_paths 关联源码。已有条目先核对，未变更才说明原因。"
-    "然后用 workflow.checkpoint 提交 project_root、requirement_results 和当前 revision；"
+    "然后用 workflow.checkpoint 提交 project、session_id、project_root、requirement_results 和当前会话 revision；"
     "无要求且 revision 为空时传 requirement_results=[]，省略 task_ids、user_evidence 和 revision。"
     "仅传 task_ids 是查询，不会完成交付。写入被拒须报告未保存。"
 )
@@ -257,7 +258,8 @@ def create_server(
         description="Experimental multi-agent coordination without production integration.",
         instructions=(
             "Before editing code, even for small fixes, call workflow.bootstrap_readonly with "
-            "project_root=<absolute workspace path> and session_id. Use the returned project "
+            "project_root=<absolute workspace path> and session_id. Use a unique ID per conversation, "
+            "keep it stable across calls and never reuse it across projects. Use the returned project "
             "for tasks.add with agent, session_id and the exact acceptance rules. "
             "Retry invalid arguments before editing. After verification call tasks.complete with "
             "changed_paths. In a configured document forest save changed rules and limits with "
@@ -345,7 +347,7 @@ def create_server(
         try:
             require_session(document, session_id, root)
         except StateError as exc:
-            raise ToolError("project_mismatch: 请核对 session_id 与原会话的 project_root。") from exc
+            raise ToolError("project_mismatch: 请核对 session_id 与原会话的 project_root。新会话请使用独立 ID，勿跨项目复用。") from exc
 
     def read_requirements(
         session_id: str, project_root: str, *, create: bool = True,
@@ -588,7 +590,7 @@ def create_server(
             if hints and passed:
                 raise ToolError("knowledge_review_required: 请用 knowledge.upsert 维护相关条目，"
                                 "未变更则在 workflow.checkpoint 或 tasks.accept 传 knowledge_unchanged={任务ID: {条目ID、key或类型: 原因}}。"
-                                "重试时一并提交所有原因。\n"
+                                "若有 candidate_id，请读原文并核对 missing_numbers 对应的边界和单位，按最新 revision 更新。若有 topic_mismatch，数值相同但主题未匹配，请核对 subject，跨语言时保留原要求中的关键术语。重试时一并提交所有原因。\n"
                                 + json.dumps(hints, ensure_ascii=False)
                                 + "".join(f"\n{note}" for note in notes))
             # Other tools may have generated files since the agent's last check.
@@ -742,7 +744,7 @@ def create_server(
     ) -> CompletionResult:
         """Mark done. Pass changed_paths including edited source files to scope review.
         For changed behavior, save the confirmed rules and boundary cases via knowledge.upsert
-        with related_paths. Explain genuinely unchanged items at workflow.checkpoint or tasks.accept."""
+        with related_paths. Run workflow.checkpoint after completion, even if a previous checkpoint passed."""
         if isinstance(changed_paths, str):
             changed_paths = [changed_paths]
         if changed_paths is not None:
@@ -760,6 +762,7 @@ def create_server(
         baseline = task["knowledge_state"] if task and task["knowledge_state"] is not None \
             else UNKNOWN_KNOWLEDGE_BASELINE
         review = None
+        linked_spec = None
         warning = ""
         state = None
         if task and (review_root := forest.review_root(Path(root))) is not None:
@@ -781,6 +784,8 @@ def create_server(
                 except ValueError as exc:
                     raise ToolError(f"state_invalid: {exc}") from exc
                 review = review_hint(slots)
+                if review:
+                    linked_spec = snapshot.suggested_spec(changed_paths, review["items"])
                 state = json.dumps(pending) if pending else None
         with lease_errors():
             coordinator.complete(project, agent, task_id, verification, session_id,
@@ -788,7 +793,11 @@ def create_server(
         result: CompletionResult = {"ok": True}
         if review:
             result["knowledge_review"] = {task_id: review}
-            result["next_action"] = REVIEW_ACTION
+            result["next_action"] = (
+                f'先用 knowledge.read(project_root=项目根目录, entry_id="{linked_spec}") 核对关联规格。'
+                '若调整同一规则，用原 entry_id 和读到的 revision 更新。不要重复新增。'
+                if linked_spec else ""
+            ) + REVIEW_ACTION
         if warning:
             result["warning"] = warning
         return result
@@ -955,7 +964,7 @@ def create_server(
         session_id: str, project_root: str, project: str | None = None,
         task_after: str = "", question_after: str = "",
     ) -> ReadOnlyBootstrapResult:
-        """First call before editing. Supply absolute project_root and session_id. Omit project.
+        """First call before editing. Supply absolute project_root and a unique, stable conversation session_id. Omit project.
         No state is created. Reuse the returned absolute project for tasks.add and all later calls."""
         root = bootstrap_root(project, project_root, readonly=True)
         requirements = inspect_requirements(session_id, root)
@@ -963,7 +972,7 @@ def create_server(
             **bootstrap_view(str(root), session_id, task_after, question_after),
             "next_action": (
                 "开发任务请在编辑前用 tasks.add 同传 agent、session_id、返回的 project 和完整验收条件，"
-                "已有认领则复用。验证后 tasks.complete 提交 changed_paths。"
+                "已有认领则复用。验证后 tasks.complete 提交 project、agent、session_id、task_id、verification、changed_paths。"
                 + ("本项目配置了文档森林。行为变化请用 knowledge.upsert 保存规格，再做 workflow.checkpoint。"
                    if forest.review_root(root) is not None else "交付前执行 workflow.checkpoint。")
             ),
@@ -985,9 +994,9 @@ def create_server(
         knowledge_offset: int = 0,
         knowledge_offsets: dict[str, int] | None = None,
     ) -> CheckpointResult:
-        """For delivery supply project_root, requirement_results and user_evidence; pass revision when submitting
-        requirement_results, checking tasks for acceptance (task_ids with user_evidence), or reviewing an existing
-        session's requirements. Status checks with only task_ids or paging need no revision.
+        """For delivery pass project, session_id, project_root and requirement_results. Include the latest revision
+        if one exists. With no requirements and null revision pass requirement_results=[] and omit revision.
+        Omit task_ids and user_evidence unless accepting tasks. Status checks with only task_ids or paging need no revision.
         knowledge_unchanged maps task IDs to {id, key or kind: reason}.
         For paging use knowledge_offset, or knowledge_offsets {task_id: next_offset} when tasks have different offsets."""
         if isinstance(revision, str):
@@ -1002,7 +1011,7 @@ def create_server(
             if knowledge_offset or any((knowledge_offsets or {}).values()):
                 raise ToolError("knowledge_offset_invalid: 仅状态检查支持知识分页。")
             if project_root is None or requirement_results is None:
-                raise ToolError("review_arguments_required: 交付检查需要 project_root 和本轮 requirement_results。")
+                raise ToolError("review_arguments_required: 交付检查同时传 project、session_id、project_root、requirement_results。普通交付省略 task_ids 和 user_evidence。")
             if not revision and (requirement_results or task_ids or user_evidence.strip()):
                 raise ToolError(REVISION_REQUIRED)
             requirements_passed, cleaned, warnings = delivery_review(
@@ -1023,6 +1032,15 @@ def create_server(
                     warnings["knowledge_review"] = hints
         if warnings.get("knowledge_review"):
             warnings["next_action"] = REVIEW_ACTION
+        if requirements_passed:
+            active = coordinator.first_working_task(project, session_id)
+            if active:
+                message = f"{active} 仍在进行。要求核对通过，任务尚未完成。"
+                warnings["warning"] = (warnings.get("warning", "") + " " + message).strip()
+                warnings["next_action"] = (
+                    "验证完成后先 tasks.complete 并传 changed_paths，再核对知识。"
+                    "用 requirements.list_readonly 取得最新会话 revision，最后重新 workflow.checkpoint。"
+                )
         questions = list_questions(project, session_id, pending=True)
         tasks = list_tasks(project)
         return {
@@ -1188,7 +1206,7 @@ def create_server(
         if not session_id and not task_id:
             return None, None
         if not session_id.strip() or not task_id.strip():
-            raise ToolError("knowledge_scope_invalid: 请同时提供 session_id 和 task_id")
+            raise ToolError("knowledge_scope_invalid: 请同时提供 session_id 和 task_id，或在只读查询时同时省略两者")
         try:
             claim = coordinator.claim_token(str(root), task_id, session_id)
         except sqlite3.Error as exc:
@@ -1299,7 +1317,9 @@ def create_server(
         project_root: str, entry_id: str = "", task: str = "", limit: int = 3, offset: int = 0,
         kind: str = "", session_id: str = "", task_id: str = "",
     ) -> ReportResult:
-        """Use entry_id for the full record and revision, or task with optional kind to search without code."""
+        """For the full record and revision pass only project_root and entry_id, omitting task and kind.
+        To search pass project_root and task with optional kind, omitting entry_id.
+        Omit both session_id and task_id unless using a claimed task, in which case supply both."""
         root = knowledge_root(project_root)
         history = knowledge_history(root, session_id, task_id)
         try:
@@ -1312,13 +1332,14 @@ def create_server(
     def write_knowledge(
         project_root: str, kind: str, title: str, content: str, topic: str = "",
         related_paths: list[str] | None = None, entry_id: str = "", revision: str = "",
-        supersedes: str = "", keep_reference: bool = False,
+        supersedes: str = "", keep_reference: bool = False, distinct_from: dict[str, str] | None = None,
         session_id: str = "", task_id: str = "", agent: str = "",
     ) -> ReportResult:
         """Save durable context, spec, scenario, adr, architecture, glossary or runbook. Omit Git logs and private data.
         Path-only context returns skipped unless keep_reference=true.
         Edit by entry_id and revision, or reuse a full hit with agent, session_id and active task_id.
-        Use supersedes for a new ADR."""
+        For rule changes read the original spec and update it with entry_id and revision, omitting topic.
+        For a separate new rule only, distinct_from maps reviewed existing spec IDs to their latest revisions. Use supersedes for a new ADR."""
         root = knowledge_root(project_root, writing=True)
         guard = nullcontext()
         if entry_id and not forest.valid_entry_id(entry_id):
@@ -1346,6 +1367,7 @@ def create_server(
             row = forest.write_knowledge(
                 root, guard, kind, title, content, topic=topic, related_paths=related_paths,
                 entry_id=entry_id, revision=revision, supersedes=supersedes, keep_reference=keep_reference,
+                distinct_from=distinct_from or {},
             )
             if "skipped" in row:
                 return {"report": row}

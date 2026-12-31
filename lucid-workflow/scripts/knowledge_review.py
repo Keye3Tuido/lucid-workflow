@@ -33,6 +33,17 @@ class KnowledgeReview:
         self.root = root
         self.catalog = catalog
 
+    def suggested_spec(self, changed_paths: list[str] | None, items: list[dict]) -> str | None:
+        """Suggest a read only for an unambiguous direct link, never authorize an update."""
+        if not changed_paths or len(changed_paths) != 1:
+            return None
+        if not any(item.get("kind") == "spec" for item in items):
+            return None
+        keys = self.catalog.paths.get(changed_paths[0], set())
+        specs = [key for key in keys if key not in self.catalog.references
+                 and key not in self.catalog.replaced and self.catalog.rows[key]["kind"] == "spec"]
+        return specs[0] if len(specs) == 1 else None
+
     def complete(self, title, baseline, changed_paths, criteria, verification):
         entries, note = forest_knowledge.review_candidates(
             self.root, self.catalog, title, baseline, changed_paths, criteria, verification,

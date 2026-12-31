@@ -22,7 +22,7 @@ Full project. 52 rules assessed: info 23, n/a 3, pass 21, review 5.
 | DEP-10 | auto | pass | no framework base classes or annotations inside |
 | DEP-11 | semantic | review | 0 type or platform switches found in inner layers |
 | CMP-01 | semantic | review | 5 files with many types or methods in scope |
-| CMP-02 | measure | info | 4 of 12 frequently co-changing file pairs cross component boundaries (1 direct, 3 indirect, 0 wit... |
+| CMP-02 | measure | info | 6 of 14 frequently co-changing file pairs cross component boundaries (1 direct, 3 indirect, 2 wit... |
 | CMP-03 | measure | info | no interface has 8 or more methods |
 | CMP-04 | measure | info | release metadata: CHANGELOG.md, package.json, pyproject.toml |
 | CMP-05 | measure | info | 3 components; toward CCP (split by change) |
@@ -67,10 +67,10 @@ Full project. 52 rules assessed: info 23, n/a 3, pass 21, review 5.
 
 - **DEP-03** `{"inner_abstractions":0,"inner_abstractions_implemented_outside":0,"outward_dependencies":0}`
 - **DEP-06** `{"cross_component_dependencies_from_inner_layers":0,"on_concrete_only":0}`
-- **CMP-02** `{"co_changing_pairs":12,"cross_pairs_with_direct_dependency":1,"cross_pairs_with_indirect_dependency":3,"cross_pairs_without_path":0,"pairs_across_components":4,"pairs_within_components":8,"window_days":90}`
+- **CMP-02** `{"co_changing_pairs":14,"cross_pairs_with_direct_dependency":1,"cross_pairs_with_indirect_dependency":3,"cross_pairs_without_path":2,"pairs_across_components":6,"pairs_within_components":8,"window_days":90}`
 - **CMP-03** `{"interfaces":0,"max_methods":0,"wide_interfaces":0}`
 - **CMP-04** `{"change_log":true,"found":["CHANGELOG.md","package.json","pyproject.toml"],"version_file":true}`
-- **CMP-05** `{"co_changes":12,"components":3,"cross_component_co_changes":4,"files_per_component":{"lucid-workflow-scripts":15,"lucid-workflow-scripts-coordination":9,"lucid-workflow-scripts-workflow-schema":1}}`
+- **CMP-05** `{"co_changes":14,"components":3,"cross_component_co_changes":6,"files_per_component":{"lucid-workflow-scripts":17,"lucid-workflow-scripts-coordination":10,"lucid-workflow-scripts-workflow-schema":1}}`
 - **MET-02** `{"lucid-workflow-scripts":{"A":0.0,"D":0.273,"I":0.727,"layer":"adapters"},"lucid-workflow-scripts-coordination":{"A":0.0,"D":0.0,"I":1.0,"layer":"frameworks"}}`
 - **MET-04** `{"mean":0.137,"outliers":[],"variance":0.019}`
 - **MET-07** `{"changes":[],"compared_to":"v1.8.0","saved":["v1.4.12","v1.4.13","v1.5.0","v1.5.1","v1.5.2","v1.7.0","v1.8.0"],"saved_total":7}`
@@ -79,12 +79,12 @@ Full project. 52 rules assessed: info 23, n/a 3, pass 21, review 5.
 - **STR-03** `{"targets":0}`
 - **BND-02** `{"presenters":[]}`
 - **BND-04** `{"branches":0,"main_files":0,"types":0}`
-- **TST-02** `{"test_files":21,"test_only_inner_layers":1,"tests_through_outer_layers":0}`
+- **TST-02** `{"test_files":24,"test_only_inner_layers":1,"tests_through_outer_layers":0}`
 - **TST-03** `{"tests_coupled_to_many_files":0,"tests_using_internals":0}`
 - **TST-05** `{"inner_components":["lucid-workflow-scripts-workflow-schema"],"platform_ties_in_inner":0,"without_tests":[]}`
 - **DEC-01** `{"baseline_debt":0,"exceptions":0,"expired_exceptions":0}`
 - **DEC-02** See full assessment for detailed metrics.
-- **DEC-03** `{"candidates":["lucid-workflow-scripts-coordination"],"commits_per_component":{"lucid-workflow-scripts":14,"lucid-workflow-scripts-coordination":16},"history_available":true,"support_only":["lucid-workflow-scripts"],"window_days":90}`
+- **DEC-03** See full assessment for detailed metrics.
 - **DEC-04** `{"interfaces":0,"unused":0,"used_without_explicit_implementation":0,"with_one_explicit_implementation":0}`
 - **DEC-05** `{"deployable_units":["."]}`
 - **DEC-06** `{"build_targets":0,"components":3,"decoupling_mode":"source-level (one deployable)"}`
@@ -93,13 +93,13 @@ Full project. 52 rules assessed: info 23, n/a 3, pass 21, review 5.
 
 Latest entry per rule among the last 100 decisions, up to 12 rules. Full history starts in `.cleararch/decisions.jsonl`.
 
+- **DEC-03** [historical] (2026-12-31, agent): 复核提交后的职责边界，保留 ForestAccess 间接访问，规格选择归 KnowledgeReview。 Reason: 近 90 天协调组件 21 次提交，非工具调用方 0。mcp_server.py 与 forest_knowledge.py 同改 7 次（100%）。b08a580 拆分后经 forest_access....
+- **CMP-01** [evidence matches] (2026-12-31, agent): 五个文件各服务单一维护群体，知识规则判断已从协议层移至复核层。 Reason: coordination/core.py 服务并发任务协调维护者，mcp_server.py 服务宿主协议集成者。test_forest_knowledge.py 验证知识规则，test_mcp_coordi...
 - **TST-02** [historical] (2026-12-31, agent): 直接测试工作流字段约束和离线知识复核。字段测试通过禁用第三方包的 Python 独立运行。
 - **BND-02** [historical] (2026-12-31, agent): MCP 负责协议返回格式及错误映射，领域层不引用 MCP 类型。
 - **CLS-03** [historical] (2026-12-31, agent): 森林访问提供按任务读取、写入和打开复核快照的入口，规则层只接收复核需要的参数。
 - **CMP-06** [historical] (2026-12-31, agent): 森林与会话共享同一组项目路径、字段及时间戳约束。工作流存储和 YAML 读写留在各自适配器。
 - **DEP-11** [historical] (2026-12-31, agent): 统一在 ForestAccess 处理镜像可用性，在 KnowledgeReview 处理延迟复核，服务层不重复解析复核内容。
-- **CMP-01** [evidence matches] (2026-12-31, agent): 协调器维护任务归属和事务，MCP 入口面向工具调用方，知识条目复核和字段约束分别由独立模块维护。 Reason: 复核了 core、mcp_server 与对应的知识、协调器和协议测试。新增的离线复核测试不依赖 HTTP...
-- **DEC-03** [historical] (2026-12-31, agent): 协调服务保留会话、事务和工具协议。ForestAccess 负责协调服务的森林读写，KnowledgeReview 负责知识复核和恢复。MCP 服务不再直接依赖 forest_knowledge。 Reason: 核对 9512c07、8b34e72、ca97d6f、e1ad062、c4643d5。过去 90 ...
 - **DEP-07** [historical] (2026-12-11, agent): 本次发布流程沿用现有工具接口。
 - **CLS-01** [historical] (2026-12-11, agent): 本次变更位于发布流程和版本清单。
 - **CMP-04** [historical] (2026-12-11, agent): Python、npm 和内嵌 Skill 的版本统一为 1.5.0。
